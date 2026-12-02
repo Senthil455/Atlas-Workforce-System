@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1514,5 +1516,122 @@ func TestRunDigestCycle_OffFrequencySendsNothing(t *testing.T) {
 	}
 	if digestQueue.Total() != 1 {
 		t.Errorf("expected the batch to stay queued, got %d items", digestQueue.Total())
+	}
+}
+
+// --- Durable digest send keys ---------------------------------------------
+
+func TestSendKeyStore_SurvivesRestart(t *testing.T) {
+	backing := &memorySendKeysBacking{keys: make(map[string]time.Time)}
+
+	first := newMemorySendKeyStore(backing)
+	if !first.Reserve("digest-key", time.Hour) {
+		t.Fatal("expected the first store to reserve the key")
+	}
+	first.Mark("digest-key", time.Hour)
+
+	// A fresh store over the same backing stands in for a restarted process.
+	restarted := newMemorySendKeyStore(backing)
+	if !restarted.Has("digest-key") {
+		t.Error("expected the send key to survive a restart")
+	}
+	if restarted.Reserve("digest-key", time.Hour) {
+		t.Error("expected a restarted scheduler not to re-reserve the same window")
+	}
+}
+
+func TestSendKeyStore_ConcurrentReserveOnlyOneWins(t *testing.T) {
+	store := newSendKeyStore()
+	const workers = 20
+	var wins int64
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if store.Reserve("same-window", time.Hour) {
+				atomic.AddInt64(&wins, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Errorf("expected exactly one reservation to win, got %d", wins)
+	}
+}
+
+func TestRunDigestCycle_SurvivesRestart(t *testing.T) {
+	isolateNotificationState(t)
+
+	originalSender := digestSender
+	defer func() { digestSender = originalSender }()
+	calls := 0
+	digestSender = func(mail DigestEmail) error {
+		calls++
+		return nil
+	}
+
+	backing := sendKeys.(*memorySendKeyStore).backing
+	prefs := func() {
+		if _, err := prefsStore.Update("tenant-a", "user-1", preferencesUpdate{
+			Email:           ptrStr("user@example.com"),
+			DigestFrequency: ptrStr("daily"),
+		}); err != nil {
+			t.Fatalf("failed to set preferences: %v", err)
+		}
+	}
+	queue := func() {
+		queueDigest(prefsKey("tenant-a", "user-1"), DigestItem{ID: "n1", Title: "Batch me"})
+	}
+
+	prefs()
+	queue()
+	noon := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	if n := runDigestCycle(noon); n != 1 {
+		t.Fatalf("expected 1 digest sent, got %d", n)
+	}
+
+	// Restart: fresh preferences and queue state, same durable send keys.
+	prefsStore = newPreferenceStore()
+	digestQueue = newDigestQueue()
+	sendKeys = newMemorySendKeyStore(backing)
+	prefs()
+	queue()
+	if n := runDigestCycle(noon.Add(5 * time.Minute)); n != 0 {
+		t.Errorf("expected the restarted scheduler not to re-send, got %d", n)
+	}
+	if calls != 1 {
+		t.Errorf("expected exactly one sender call across the restart, got %d", calls)
+	}
+}
+
+func TestRunDigestCycle_FailedSendReleasesReservation(t *testing.T) {
+	isolateNotificationState(t)
+
+	originalSender := digestSender
+	defer func() { digestSender = originalSender }()
+	failed := false
+	digestSender = func(mail DigestEmail) error {
+		if !failed {
+			failed = true
+			return errors.New("smtp down")
+		}
+		return nil
+	}
+
+	if _, err := prefsStore.Update("tenant-a", "user-1", preferencesUpdate{
+		Email:           ptrStr("user@example.com"),
+		DigestFrequency: ptrStr("daily"),
+	}); err != nil {
+		t.Fatalf("failed to set preferences: %v", err)
+	}
+	queueDigest(prefsKey("tenant-a", "user-1"), DigestItem{ID: "n1", Title: "Retry me"})
+
+	noon := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	if n := runDigestCycle(noon); n != 0 {
+		t.Errorf("expected the failed send to report 0, got %d", n)
+	}
+	if n := runDigestCycle(noon.Add(time.Minute)); n != 1 {
+		t.Errorf("expected the retry to send after the reservation was released, got %d", n)
 	}
 }
