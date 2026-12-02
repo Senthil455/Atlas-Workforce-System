@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -728,12 +729,18 @@ func TestPreferenceStore_UpdateValidation(t *testing.T) {
 		t.Error("expected error for unsupported digest frequency")
 	}
 
-	updated, err := s.Update("tenant-a", "user-1", preferencesUpdate{DigestFrequency: ptrStr("WEEKLY")})
+	updated, err := s.Update("tenant-a", "user-1", preferencesUpdate{
+		DigestFrequency: ptrStr("WEEKLY"),
+		Email:           ptrStr("User@Example.COM"),
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if updated.DigestFrequency != "weekly" {
 		t.Errorf("expected frequency to be normalized to weekly, got %s", updated.DigestFrequency)
+	}
+	if updated.Email != "user@example.com" {
+		t.Errorf("expected the email to be trimmed and lower-cased, got %q", updated.Email)
 	}
 	if updated.UpdatedAt == "" {
 		t.Error("expected updated_at to be recorded")
@@ -871,7 +878,7 @@ func TestHandlePreferences_PutAppliesPartialUpdate(t *testing.T) {
 	})
 	handler := internalAuthMiddleware(handlePreferences)
 
-	body := `{"channels":{"email":true},"categories":{"leave":{"in_app":false,"digest":true}},"quiet_hours":{"enabled":true,"start":"21:30","end":"06:30"},"digest_frequency":"weekly"}`
+	body := `{"email":"user2@example.com","channels":{"email":true},"categories":{"leave":{"in_app":false,"digest":true}},"quiet_hours":{"enabled":true,"start":"21:30","end":"06:30"},"digest_frequency":"weekly"}`
 	req := httptest.NewRequest("PUT", "/preferences", bytes.NewBufferString(body))
 	req.Header.Set("x-internal-auth", token)
 	w := httptest.NewRecorder()
@@ -911,8 +918,8 @@ func TestHandlePreferences_PutAppliesPartialUpdate(t *testing.T) {
 	req.Header.Set("x-internal-auth", token)
 	w = httptest.NewRecorder()
 	handler(w, req)
-	if w.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 for an invalid frequency, got %d", w.Code)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Errorf("expected 422 for an invalid frequency, got %d", w.Code)
 	}
 }
 
@@ -1416,5 +1423,96 @@ func TestHandleUnsubscribe(t *testing.T) {
 	}
 	if prefsStore.Get("tenant-a", "user-1").Unsubscribed {
 		t.Error("expected an explicit save to clear the unsubscribed flag")
+	}
+}
+
+// --- Digest preference validation -----------------------------------------
+
+func TestValidatePreferences(t *testing.T) {
+	cases := []struct {
+		name    string
+		update  preferencesUpdate
+		wantErr bool
+	}{
+		{"daily ok", preferencesUpdate{Email: ptrStr("a@b.co"), DigestFrequency: ptrStr("daily")}, false},
+		{"weekly ok", preferencesUpdate{Email: ptrStr("a@b.co"), DigestFrequency: ptrStr("weekly")}, false},
+		{"off needs no email", preferencesUpdate{DigestFrequency: ptrStr("off")}, false},
+		{"unknown frequency", preferencesUpdate{Email: ptrStr("a@b.co"), DigestFrequency: ptrStr("hourly")}, true},
+		{"empty email with digest", preferencesUpdate{Email: ptrStr(""), DigestFrequency: ptrStr("daily")}, true},
+		{"address without @", preferencesUpdate{Email: ptrStr("not-an-address")}, true},
+		{"address with spaces", preferencesUpdate{Email: ptrStr("a b@c.co")}, true},
+		{"address too long", preferencesUpdate{Email: ptrStr(strings.Repeat("a", 250) + "@b.co")}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newPreferenceStore()
+			if _, err := s.Update("tenant-a", "user-1", tc.update); (err != nil) != tc.wantErr {
+				t.Errorf("Update() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestUpdateNormalizesEmail(t *testing.T) {
+	s := newPreferenceStore()
+	prefs, err := s.Update("tenant-a", "user-1", preferencesUpdate{Email: ptrStr("  Alice@Example.COM  ")})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if prefs.Email != "alice@example.com" {
+		t.Errorf("expected a normalized email, got %q", prefs.Email)
+	}
+}
+
+func TestHandlePreferences_RejectsInvalidPreferences(t *testing.T) {
+	isolateNotificationState(t)
+
+	req := httptest.NewRequest("PUT", "/preferences",
+		strings.NewReader(`{"digest_frequency":"hourly"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant-Id", "tenant-a")
+	req.Header.Set("X-User-Id", "user-1")
+	w := httptest.NewRecorder()
+	handlePreferences(w, req)
+
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422, got %d", w.Code)
+	}
+	var body struct {
+		Fields map[string]string `json:"fields"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("failed to decode body: %v", err)
+	}
+	if _, ok := body.Fields["digest_frequency"]; !ok {
+		t.Errorf("expected a digest_frequency field error, got %v", body.Fields)
+	}
+}
+
+func TestRunDigestCycle_OffFrequencySendsNothing(t *testing.T) {
+	isolateNotificationState(t)
+
+	originalSender := digestSender
+	defer func() { digestSender = originalSender }()
+	calls := 0
+	digestSender = func(mail DigestEmail) error {
+		calls++
+		return nil
+	}
+
+	if _, err := prefsStore.Update("tenant-a", "user-1", preferencesUpdate{
+		Email:           ptrStr("user@example.com"),
+		DigestFrequency: ptrStr("off"),
+	}); err != nil {
+		t.Fatalf("failed to set preferences: %v", err)
+	}
+	queueDigest(prefsKey("tenant-a", "user-1"), DigestItem{ID: "n1", Title: "Held"})
+
+	noon := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	if n := runDigestCycle(noon); n != 0 || calls != 0 {
+		t.Errorf("expected no digest while off, sent %d (calls %d)", n, calls)
+	}
+	if digestQueue.Total() != 1 {
+		t.Errorf("expected the batch to stay queued, got %d items", digestQueue.Total())
 	}
 }

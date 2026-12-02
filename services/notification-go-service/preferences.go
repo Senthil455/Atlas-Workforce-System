@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -95,7 +96,7 @@ type NotificationPreferences struct {
 	Channels   ChannelSettings            `json:"channels"`
 	Categories map[string]ChannelSettings `json:"categories"`
 	QuietHours QuietHours                 `json:"quiet_hours"`
-	// DigestFrequency is "daily" or "weekly".
+	// DigestFrequency is "daily", "weekly" or "off".
 	DigestFrequency string `json:"digest_frequency"`
 	// Unsubscribed is set by the one-click email unsubscribe and cleared by
 	// the next explicit preferences save.
@@ -260,17 +261,49 @@ func applyChannelUpdate(current ChannelSettings, upd channelUpdate) ChannelSetti
 	return current
 }
 
+// validationError carries the offending field so the HTTP layer can return a
+// field-level 422 instead of a generic message.
+type validationError struct {
+	Field   string
+	Message string
+}
+
+func (e *validationError) Error() string { return e.Message }
+
+const maxEmailLength = 254
+
+var validDigestFrequencies = map[string]bool{"daily": true, "weekly": true, "off": true}
+
+// normalizeEmail trims surrounding whitespace and lower-cases the address so
+// the scheduler and the store always compare the same value.
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+// validEmail performs the cheap structural check the settings form needs; the
+// transport still owns real deliverability.
+func validEmail(email string) bool {
+	if len(email) > maxEmailLength {
+		return false
+	}
+	if strings.ContainsAny(email, " \t\r\n") {
+		return false
+	}
+	at := strings.Index(email, "@")
+	return at > 0 && at < len(email)-1 && strings.Count(email, "@") == 1
+}
+
 func validateQuietHours(upd quietHoursUpdate) (QuietHours, error) {
 	quiet := QuietHours{Enabled: upd.Enabled, Start: upd.Start, End: upd.End, Timezone: "UTC"}
 	if upd.Enabled || upd.Start != "" || upd.End != "" {
 		if _, ok := parseClock(upd.Start); !ok {
-			return quiet, fmt.Errorf("quiet hours start must be HH:MM")
+			return quiet, &validationError{Field: "quiet_hours", Message: "quiet hours start must be HH:MM"}
 		}
 		if _, ok := parseClock(upd.End); !ok {
-			return quiet, fmt.Errorf("quiet hours end must be HH:MM")
+			return quiet, &validationError{Field: "quiet_hours", Message: "quiet hours end must be HH:MM"}
 		}
 		if upd.Start == upd.End {
-			return quiet, fmt.Errorf("quiet hours start and end must differ")
+			return quiet, &validationError{Field: "quiet_hours", Message: "quiet hours start and end must differ"}
 		}
 	}
 	return quiet, nil
@@ -280,7 +313,7 @@ func validateQuietHours(upd quietHoursUpdate) (QuietHours, error) {
 // effective result. Critical categories cannot lose their in-app channel.
 func (s *PreferenceStore) Update(tenantID, userID string, upd preferencesUpdate) (NotificationPreferences, error) {
 	if userID == "" {
-		return NotificationPreferences{}, fmt.Errorf("user id is required")
+		return NotificationPreferences{}, &validationError{Field: "user_id", Message: "user id is required"}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -292,15 +325,19 @@ func (s *PreferenceStore) Update(tenantID, userID string, upd preferencesUpdate)
 	prefs.TenantID = tenantID
 	prefs.UserID = userID
 
-	if upd.Email != nil && *upd.Email != "" {
-		prefs.Email = *upd.Email
+	if upd.Email != nil {
+		email := normalizeEmail(*upd.Email)
+		if email != "" && !validEmail(email) {
+			return NotificationPreferences{}, &validationError{Field: "email", Message: "email must be a valid address of at most 254 characters"}
+		}
+		prefs.Email = email
 	}
 	if upd.Channels != nil {
 		prefs.Channels = applyChannelUpdate(prefs.Channels, *upd.Channels)
 	}
 	for category, change := range upd.Categories {
 		if !knownCategory(category) {
-			return NotificationPreferences{}, fmt.Errorf("unknown category %q", category)
+			return NotificationPreferences{}, &validationError{Field: "categories", Message: fmt.Sprintf("unknown category %q", category)}
 		}
 		prefs.Categories[category] = applyChannelUpdate(prefs.effective(category), change)
 	}
@@ -313,8 +350,11 @@ func (s *PreferenceStore) Update(tenantID, userID string, upd preferencesUpdate)
 	}
 	if upd.DigestFrequency != nil {
 		freq := strings.ToLower(strings.TrimSpace(*upd.DigestFrequency))
-		if freq != "daily" && freq != "weekly" {
-			return NotificationPreferences{}, fmt.Errorf("digest frequency must be daily or weekly")
+		if !validDigestFrequencies[freq] {
+			return NotificationPreferences{}, &validationError{Field: "digest_frequency", Message: "digest frequency must be daily, weekly or off"}
+		}
+		if freq != "off" && prefs.Email == "" {
+			return NotificationPreferences{}, &validationError{Field: "digest_frequency", Message: "an email address is required when the digest is enabled"}
 		}
 		prefs.DigestFrequency = freq
 	}
@@ -436,6 +476,14 @@ func handlePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 		prefs, err := prefsStore.Update(tenantID, userID, upd)
 		if err != nil {
+			var validation *validationError
+			if errors.As(err, &validation) {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]interface{}{
+					"error":  "Invalid preferences",
+					"fields": map[string]string{validation.Field: validation.Message},
+				})
+				return
+			}
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
 			return
 		}

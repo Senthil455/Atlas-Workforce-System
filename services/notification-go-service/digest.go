@@ -172,6 +172,11 @@ func runDigestCycle(now time.Time) int {
 		}
 		tenantID, userID := splitPrefsKey(key)
 		prefs := prefsStore.Get(tenantID, userID)
+		if prefs.DigestFrequency == "off" {
+			// Digest delivery is disabled; keep the batch queued in case the
+			// user re-enables it later in the same window.
+			continue
+		}
 		if prefs.Email == "" {
 			// No address on file yet; keep the batch queued until the user
 			// visits settings (which records the authenticated email).
