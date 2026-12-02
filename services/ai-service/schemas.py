@@ -51,6 +51,7 @@ class PredictionResponse(BaseModel):
     risk_factors: list[dict] = []
     recommendations: list[str] = []
     confidence_interval: Optional[dict] = None
+    method: str = "deterministic_heuristic_estimate"
 
 class SalaryRecommendationRequest(BaseModel):
     employee_id: str
@@ -78,6 +79,7 @@ class WorkforceForecastResponse(BaseModel):
     total_headcount_projection: list[dict] = []
     key_insights: list[str] = []
     confidence: float
+    method: str = "deterministic_heuristic_estimate"
 
 class PolicyQuery(BaseModel):
     query: str
@@ -207,6 +209,12 @@ class ShiftOptimizationRequest(BaseModel):
         for item in v:
             if len(item) > 20:
                 raise ValueError("date entries must be at most 20 chars")
+            try:
+                datetime.strptime(item, "%Y-%m-%d")
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"date '{item}' must be a valid YYYY-MM-DD date"
+                )
         return v
 
     @field_validator("constraints")
@@ -221,6 +229,7 @@ class ShiftOptimizationResponse(BaseModel):
     coverage_gaps: list[dict] = []
     cost_savings: float
     efficiency_gain: float
+    method: str = "deterministic_heuristic_estimate"
 
 class SuccessionPlanRequest(BaseModel):
     position: str = Field(..., min_length=1, max_length=200)
@@ -245,6 +254,7 @@ class BudgetForecastResponse(BaseModel):
     total_forecast: float
     variance_analysis: dict
     recommendations: list[str] = []
+    method: str = "deterministic_heuristic_estimate"
 
 class PerformanceSummaryRequest(BaseModel):
     employee_id: str

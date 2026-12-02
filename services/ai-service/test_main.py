@@ -81,6 +81,49 @@ async def test_shift_optimization_ok():
 
 
 @pytest.mark.asyncio
+async def test_attrition_prediction_is_deterministic():
+    body = {"employee_id": "emp-42", "department": "Engineering"}
+    async with _authed() as client:
+        first = await client.post("/api/v1/ai/attrition-prediction", json=body)
+        second = await client.post("/api/v1/ai/attrition-prediction", json=body)
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert first.json()["method"] == "deterministic_heuristic_estimate"
+
+
+@pytest.mark.asyncio
+async def test_burnout_and_promotion_are_deterministic():
+    body = {"employee_id": "emp-42", "department": "Engineering"}
+    async with _authed() as client:
+        for path in ("burnout-prediction", "promotion-prediction"):
+            first = await client.post(f"/api/v1/ai/{path}", json=body)
+            second = await client.post(f"/api/v1/ai/{path}", json=body)
+            assert first.status_code == 200
+            assert first.json() == second.json(), path
+
+
+@pytest.mark.asyncio
+async def test_workforce_forecast_is_deterministic():
+    body = {"department": "Engineering", "horizon_months": 6}
+    async with _authed() as client:
+        first = await client.post("/api/v1/ai/workforce-forecasting", json=body)
+        second = await client.post("/api/v1/ai/workforce-forecasting", json=body)
+    assert first.status_code == 200
+    assert first.json() == second.json()
+
+
+@pytest.mark.asyncio
+async def test_shift_optimization_rejects_malformed_dates():
+    async with _authed() as client:
+        for bad in (["not-a-date", "2026-01-07"], ["2026-13-40"]):
+            resp = await client.post(
+                "/api/v1/ai/shift-optimization",
+                json={"department": "Engineering", "date_range": bad},
+            )
+            assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
 async def test_budget_forecasting_ok():
     async with _authed() as client:
         resp = await client.post("/api/v1/ai/budget-forecasting", json={
