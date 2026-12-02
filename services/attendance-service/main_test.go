@@ -194,7 +194,7 @@ func TestClockIn_Remote(t *testing.T) {
 	app := setupTestApp()
 	app.Post("/api/attendance/clock-in", clockIn)
 
-	body := `{"employeeId": "emp-123", "isRemote": true}`
+	body := fmt.Sprintf(`{"employeeId": "emp-123", "localDate": %q, "isRemote": true}`, time.Now().UTC().Format("2006-01-02"))
 	req := httptest.NewRequest("POST", "/api/attendance/clock-in", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := app.Test(req)
@@ -216,7 +216,7 @@ func TestClockIn_WFH(t *testing.T) {
 	app := setupTestApp()
 	app.Post("/api/attendance/clock-in", clockIn)
 
-	body := `{"employeeId": "emp-123", "isWfh": true}`
+	body := fmt.Sprintf(`{"employeeId": "emp-123", "localDate": %q, "isWfh": true}`, time.Now().UTC().Format("2006-01-02"))
 	req := httptest.NewRequest("POST", "/api/attendance/clock-in", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := app.Test(req)
