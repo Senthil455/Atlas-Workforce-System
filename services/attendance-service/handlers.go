@@ -55,41 +55,62 @@ func getEmployeeID(c *fiber.Ctx) string {
 // List attendance records
 func listAttendance(c *fiber.Ctx) error {
 	tenantId := getTenant(c)
+	page, pageSize, offset := parsePaging(c)
+	// Existing clients read a bare array, so paging metadata travels in
+	// headers rather than changing the response shape.
+	setPagingHeaders(c, page, pageSize, 0)
 	if db == nil {
 		return c.JSON([]AttendanceRecord{})
 	}
 	// Best-effort flag for records left open past the threshold (forgotten
 	// clock-out). Runs async so reads stay fast; skips already-flagged rows.
 	// Bounded so a slow DB cannot pile up goroutines after the response.
+	database := db
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		flagStaleOpenRecords(ctx, tenantId)
+		flagStaleOpenRecords(ctx, database, tenantId)
 	}()
-	var records []AttendanceRecord
-	q := db.Where("tenant_id = ?", tenantId).Order("date DESC, clock_in DESC")
 
-	if empID := c.Query("employeeId"); empID != "" {
-		q = q.Where("employee_id = ?", empID)
+	// The filter is rebuilt for the count and the page so both queries use
+	// exactly the same tenant and filter predicates.
+	filtered := func() *gorm.DB {
+		q := db.Where("tenant_id = ?", tenantId)
+		if empID := c.Query("employeeId"); empID != "" {
+			q = q.Where("employee_id = ?", empID)
+		}
+		if status := c.Query("status"); status != "" {
+			q = q.Where("status = ?", status)
+		}
+		if date := c.Query("date"); date != "" {
+			q = q.Where("date = ?", date)
+		}
+		if startDate := c.Query("startDate"); startDate != "" {
+			q = q.Where("date >= ?", startDate)
+		}
+		if endDate := c.Query("endDate"); endDate != "" {
+			q = q.Where("date <= ?", endDate)
+		}
+		return q
 	}
-	if status := c.Query("status"); status != "" {
-		q = q.Where("status = ?", status)
+
+	var total int64
+	if err := filtered().Model(&AttendanceRecord{}).Count(&total).Error; err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": "Failed to count attendance records"})
 	}
-	if date := c.Query("date"); date != "" {
-		q = q.Where("date = ?", date)
-	}
-	if startDate := c.Query("startDate"); startDate != "" {
-		q = q.Where("date >= ?", startDate)
-	}
-	if endDate := c.Query("endDate"); endDate != "" {
-		q = q.Where("date <= ?", endDate)
-	}
-	_, pageSize, offset := parsePaging(c)
-	q.Offset(offset).Limit(pageSize).Find(&records)
-	if records == nil {
-		records = []AttendanceRecord{}
-	}
+
+	records := []AttendanceRecord{}
+	filtered().Order("date DESC, clock_in DESC").Offset(offset).Limit(pageSize).Find(&records)
+	setPagingHeaders(c, page, pageSize, total)
 	return c.JSON(records)
+}
+
+// setPagingHeaders exposes the paging envelope to clients that cannot infer
+// it from a bare array response.
+func setPagingHeaders(c *fiber.Ctx, page, pageSize int, total int64) {
+	c.Set("X-Total-Count", strconv.FormatInt(total, 10))
+	c.Set("X-Page", strconv.Itoa(page))
+	c.Set("X-Page-Size", strconv.Itoa(pageSize))
 }
 
 // Get single attendance record
@@ -1644,8 +1665,8 @@ func logAnomaly(tenantID, employeeID string, recordID *uint, anomalyType, severi
 // flagStaleOpenRecords marks still-open records past the threshold so a
 // forgotten clock-out shows up in the anomaly list instead of silently
 // growing. Already-flagged rows are skipped.
-func flagStaleOpenRecords(ctx context.Context, tenantId string) {
-	if db == nil {
+func flagStaleOpenRecords(ctx context.Context, database *gorm.DB, tenantId string) {
+	if database == nil {
 		return
 	}
 	select {
@@ -1655,7 +1676,7 @@ func flagStaleOpenRecords(ctx context.Context, tenantId string) {
 	}
 	cutoff := time.Now().UTC().Add(-MaxOpenRecordHours * time.Hour)
 	var stale []AttendanceRecord
-	db.Where("tenant_id = ? AND clock_out IS NULL AND clock_in < ?", tenantId, cutoff).Find(&stale)
+	database.Where("tenant_id = ? AND clock_out IS NULL AND clock_in < ?", tenantId, cutoff).Find(&stale)
 	for i := range stale {
 		select {
 		case <-ctx.Done():
@@ -1664,13 +1685,13 @@ func flagStaleOpenRecords(ctx context.Context, tenantId string) {
 		}
 		r := stale[i]
 		var existing int64
-		db.Model(&AnomalyLog{}).Where("tenant_id = ? AND record_id = ? AND anomaly_type = ? AND is_resolved = ?",
+		database.Model(&AnomalyLog{}).Where("tenant_id = ? AND record_id = ? AND anomaly_type = ? AND is_resolved = ?",
 			tenantId, r.ID, "open_record_exceeded", false).Count(&existing)
 		if existing > 0 {
 			continue
 		}
 		openHours := math.Round(time.Now().UTC().Sub(r.ClockIn.UTC()).Hours()*100) / 100
-		db.Create(&AnomalyLog{
+		database.Create(&AnomalyLog{
 			TenantID:    tenantId,
 			EmployeeID:  r.EmployeeID,
 			RecordID:    &r.ID,
