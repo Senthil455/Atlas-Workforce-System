@@ -200,7 +200,7 @@ Atlas is a full‑stack HRMS platform built with **4 backend runtimes** (Node.js
 - `POST /logout` — Revoke refresh token
 
 ### Employee Service (`:8001`)
-- `GET /employees` — Paginated list with search
+- `GET /employees` — Paginated list with literal search (max 200 characters; regex metacharacters are escaped)
 - `GET /employees/{email}` — Get by email
 - `POST /employees` — Create employee
 - `PUT /employees/{email}` — Update employee

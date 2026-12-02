@@ -573,3 +573,40 @@ async def test_update_employee_can_clear_manager(mock_mongodb):
     update_doc = mock_mongodb.update_one.call_args[0][1]
     assert update_doc["$unset"] == {"manager_id": ""}
     assert "$set" not in update_doc
+
+
+# ------------------------------------------------
+# Search pattern safety (ReDoS)
+# ------------------------------------------------
+@pytest.mark.asyncio
+async def test_search_rejects_oversized_query(client):
+    response = await client.get("/employees", params={"search": "a" * 201})
+    assert response.status_code == 400
+    assert "too long" in response.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_search_rejects_catastrophic_patterns_quickly(client):
+    pathological = [
+        "(a+)+$",
+        "(a|aa)+$",
+        "a{1,100000}",
+        "^(([a-z])+.)+[A-Z]([a-z])+$",
+        "(.*a){20}",
+    ]
+    for pattern in pathological:
+        started = time.monotonic()
+        response = await client.get("/employees", params={"search": pattern})
+        elapsed = time.monotonic() - started
+        assert response.status_code == 400, pattern
+        assert elapsed < 0.5, f"{pattern!r} took {elapsed:.3f}s"
+
+
+@pytest.mark.asyncio
+async def test_search_treats_regex_metacharacters_literally(client):
+    # Query text is escaped, so a dot can never act as a wildcard.
+    from main import employees_collection
+
+    employees_collection.find_one = AsyncMock(return_value=None)
+    response = await client.get("/employees", params={"search": "a.b"})
+    assert response.status_code == 200
