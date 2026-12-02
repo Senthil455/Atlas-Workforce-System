@@ -12,7 +12,17 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"gorm.io/gorm"
 )
+
+// rowLock applies a pessimistic row lock on databases that support it.
+// SQLite (used by tests) has no SELECT ... FOR UPDATE.
+func rowLock(tx *gorm.DB) *gorm.DB {
+	if tx.Dialector.Name() == "sqlite" {
+		return tx
+	}
+	return tx.Set("gorm:query_option", "FOR UPDATE")
+}
 
 func parsePaging(c *fiber.Ctx) (page, pageSize, offset int) {
 	page = 1
@@ -223,7 +233,7 @@ func clockIn(c *fiber.Ctx) error {
 	tx := db.Begin()
 
 	var existing AttendanceRecord
-	err := tx.Set("gorm:query_option", "FOR UPDATE").
+	err := rowLock(tx).
 		Where("tenant_id = ? AND employee_id = ? AND date = ?", tenantId, req.EmployeeID, today).
 		First(&existing).Error
 	if err == nil {
@@ -269,9 +279,10 @@ func clockOut(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "Invalid request"})
 	}
 
-	today := req.LocalDate
-	if today == "" {
-		today = time.Now().UTC().Format("2006-01-02")
+	if req.LocalDate != "" {
+		if _, err := time.Parse("2006-01-02", req.LocalDate); err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": "localDate must be YYYY-MM-DD"})
+		}
 	}
 	tenantId := getTenant(c)
 
@@ -279,20 +290,38 @@ func clockOut(c *fiber.Ctx) error {
 		return c.JSON(fiber.Map{"status": "Mock clocked out for " + req.EmployeeID})
 	}
 
-	// Atomic clock-out with transaction + pessimistic locking
+	// Atomic clock-out with transaction + pessimistic locking. When the
+	// client omits localDate the open record is resolved by employee and
+	// tenant, because the stored date is the employee's local date and can
+	// differ from the server's UTC date near midnight.
 	tx := db.Begin()
 
 	var record AttendanceRecord
-	err := tx.Set("gorm:query_option", "FOR UPDATE").
-		Where("tenant_id = ? AND employee_id = ? AND date = ?", tenantId, req.EmployeeID, today).
-		First(&record).Error
+	var err error
+	if req.LocalDate != "" {
+		err = rowLock(tx).
+			Where("tenant_id = ? AND employee_id = ? AND date = ?", tenantId, req.EmployeeID, req.LocalDate).
+			First(&record).Error
+	} else {
+		err = rowLock(tx).
+			Where("tenant_id = ? AND employee_id = ? AND clock_out IS NULL", tenantId, req.EmployeeID).
+			Order("clock_in DESC").First(&record).Error
+		if err != nil {
+			// A retry after a successful close has nothing open left; fall
+			// back to the most recent record so the response is idempotent.
+			err = rowLock(tx).
+				Where("tenant_id = ? AND employee_id = ?", tenantId, req.EmployeeID).
+				Order("date DESC, clock_in DESC").First(&record).Error
+		}
+	}
 	if err != nil {
 		tx.Rollback()
 		return c.Status(404).JSON(fiber.Map{"error": "No clock in found for today"})
 	}
 	if record.ClockOut != nil {
+		// Already closed: retries must see the original result, not an error.
 		tx.Rollback()
-		return c.Status(400).JSON(fiber.Map{"error": "Already clocked out"})
+		return c.JSON(record)
 	}
 
 	loc := record.ClockIn.Location()
