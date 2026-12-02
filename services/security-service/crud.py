@@ -146,8 +146,12 @@ def create_zt_policy(db: Session, data: dict):
     db.refresh(policy)
     return policy
 
-def update_zt_policy(db: Session, policy_id: uuid.UUID, data: dict):
-    policy = db.query(ZeroTrustPolicy).filter(ZeroTrustPolicy.id == policy_id).first()
+def update_zt_policy(db: Session, policy_id: uuid.UUID, data: dict, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    policy = db.query(ZeroTrustPolicy).filter(
+        ZeroTrustPolicy.id == policy_id,
+        ZeroTrustPolicy.tenant_id == tenant_id,
+    ).first()
     if not policy:
         return None
     apply_updates(policy, data, ZT_UPDATE_FIELDS)
@@ -156,8 +160,12 @@ def update_zt_policy(db: Session, policy_id: uuid.UUID, data: dict):
     db.refresh(policy)
     return policy
 
-def delete_zt_policy(db: Session, policy_id: uuid.UUID):
-    policy = db.query(ZeroTrustPolicy).filter(ZeroTrustPolicy.id == policy_id).first()
+def delete_zt_policy(db: Session, policy_id: uuid.UUID, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    policy = db.query(ZeroTrustPolicy).filter(
+        ZeroTrustPolicy.id == policy_id,
+        ZeroTrustPolicy.tenant_id == tenant_id,
+    ).first()
     if not policy:
         return False
     db.delete(policy)
@@ -210,8 +218,12 @@ def create_ca_policy(db: Session, data: dict):
     db.refresh(policy)
     return policy
 
-def update_ca_policy(db: Session, policy_id: uuid.UUID, data: dict):
-    policy = db.query(ConditionalAccessPolicy).filter(ConditionalAccessPolicy.id == policy_id).first()
+def update_ca_policy(db: Session, policy_id: uuid.UUID, data: dict, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    policy = db.query(ConditionalAccessPolicy).filter(
+        ConditionalAccessPolicy.id == policy_id,
+        ConditionalAccessPolicy.tenant_id == tenant_id,
+    ).first()
     if not policy:
         return None
     apply_updates(policy, data, CA_UPDATE_FIELDS)
@@ -220,8 +232,12 @@ def update_ca_policy(db: Session, policy_id: uuid.UUID, data: dict):
     db.refresh(policy)
     return policy
 
-def delete_ca_policy(db: Session, policy_id: uuid.UUID):
-    policy = db.query(ConditionalAccessPolicy).filter(ConditionalAccessPolicy.id == policy_id).first()
+def delete_ca_policy(db: Session, policy_id: uuid.UUID, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    policy = db.query(ConditionalAccessPolicy).filter(
+        ConditionalAccessPolicy.id == policy_id,
+        ConditionalAccessPolicy.tenant_id == tenant_id,
+    ).first()
     if not policy:
         return False
     db.delete(policy)
@@ -408,8 +424,12 @@ def list_privileged_access(db: Session, tenant_id: str, user_id: str = None, sta
     q = q.order_by(desc(PrivilegedAccess.created_at))
     return _paginate(q, page, page_size)
 
-def approve_privileged_access(db: Session, grant_id: uuid.UUID, approved_by: str):
-    grant = db.query(PrivilegedAccess).filter(PrivilegedAccess.id == grant_id).first()
+def approve_privileged_access(db: Session, grant_id: uuid.UUID, approved_by: str, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    grant = db.query(PrivilegedAccess).filter(
+        PrivilegedAccess.id == grant_id,
+        PrivilegedAccess.tenant_id == tenant_id,
+    ).first()
     if not grant:
         return None
     grant.status = "approved"
@@ -420,8 +440,12 @@ def approve_privileged_access(db: Session, grant_id: uuid.UUID, approved_by: str
     db.refresh(grant)
     return grant
 
-def revoke_privileged_access(db: Session, grant_id: uuid.UUID):
-    grant = db.query(PrivilegedAccess).filter(PrivilegedAccess.id == grant_id).first()
+def revoke_privileged_access(db: Session, grant_id: uuid.UUID, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    grant = db.query(PrivilegedAccess).filter(
+        PrivilegedAccess.id == grant_id,
+        PrivilegedAccess.tenant_id == tenant_id,
+    ).first()
     if not grant:
         return False
     grant.status = "revoked"
@@ -496,8 +520,12 @@ def report_dlp_incident(db: Session, data: dict):
     db.refresh(incident)
     return incident
 
-def update_dlp_incident(db: Session, incident_id: uuid.UUID, status: str):
-    incident = db.query(DLPIncident).filter(DLPIncident.id == incident_id).first()
+def update_dlp_incident(db: Session, incident_id: uuid.UUID, status: str, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    incident = db.query(DLPIncident).filter(
+        DLPIncident.id == incident_id,
+        DLPIncident.tenant_id == tenant_id,
+    ).first()
     if not incident:
         return None
     incident.status = status
@@ -523,9 +551,11 @@ def create_encryption_key(db: Session, data: dict):
     db.refresh(key)
     return key
 
-def rotate_encryption_key(db: Session, key_id_str: str, new_data: dict) -> dict:
+def rotate_encryption_key(db: Session, key_id_str: str, new_data: dict, tenant_id: str) -> dict:
+    tenant_id = _require_tenant(tenant_id)
     old_key = db.query(EncryptionKey).filter(
         EncryptionKey.key_id == key_id_str,
+        EncryptionKey.tenant_id == tenant_id,
         EncryptionKey.status == "active"
     ).first()
     if not old_key:
@@ -588,6 +618,13 @@ def create_data_residency(db: Session, data: dict):
     db.refresh(policy)
     return policy
 
+def get_data_residency(db: Session, policy_id: uuid.UUID, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    return db.query(DataResidencyPolicy).filter(
+        DataResidencyPolicy.id == policy_id,
+        DataResidencyPolicy.tenant_id == tenant_id,
+    ).first()
+
 def check_data_residency(policy: DataResidencyPolicy, target_region: str) -> dict:
     result = {
         "allowed": False,
@@ -634,8 +671,12 @@ def start_session_recording(db: Session, data: dict):
     db.refresh(recording)
     return recording
 
-def stop_session_recording(db: Session, recording_id: uuid.UUID):
-    recording = db.query(SessionRecording).filter(SessionRecording.id == recording_id).first()
+def stop_session_recording(db: Session, recording_id: uuid.UUID, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    recording = db.query(SessionRecording).filter(
+        SessionRecording.id == recording_id,
+        SessionRecording.tenant_id == tenant_id,
+    ).first()
     if not recording:
         return None
     recording.status = "completed"
@@ -646,8 +687,12 @@ def stop_session_recording(db: Session, recording_id: uuid.UUID):
     db.refresh(recording)
     return recording
 
-def add_session_event(db: Session, recording_id: uuid.UUID, event: dict):
-    recording = db.query(SessionRecording).filter(SessionRecording.id == recording_id).first()
+def add_session_event(db: Session, recording_id: uuid.UUID, event: dict, tenant_id: str):
+    tenant_id = _require_tenant(tenant_id)
+    recording = db.query(SessionRecording).filter(
+        SessionRecording.id == recording_id,
+        SessionRecording.tenant_id == tenant_id,
+    ).first()
     if not recording:
         return None
     events = recording.events or []
