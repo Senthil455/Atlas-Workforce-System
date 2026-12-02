@@ -246,9 +246,9 @@ async def get_zt(policy_id: uuid.UUID, request: Request, verified_tenant: str = 
     return policy
 
 @app.put("/api/v1/security/zero-trust/{policy_id}", response_model=ZeroTrustPolicyResponse, tags=["Zero Trust"])
-async def update_zt(policy_id: uuid.UUID, payload: ZeroTrustPolicyUpdate, db: Session = Depends(get_db)):
+async def update_zt(policy_id: uuid.UUID, payload: ZeroTrustPolicyUpdate, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
     try:
-        updated = update_zt_policy(db, policy_id, payload.model_dump(exclude_unset=True))
+        updated = update_zt_policy(db, policy_id, payload.model_dump(exclude_unset=True), verified_tenant)
     except MassAssignmentError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not updated:
@@ -256,8 +256,8 @@ async def update_zt(policy_id: uuid.UUID, payload: ZeroTrustPolicyUpdate, db: Se
     return updated
 
 @app.delete("/api/v1/security/zero-trust/{policy_id}", tags=["Zero Trust"])
-async def delete_zt(policy_id: uuid.UUID, db: Session = Depends(get_db)):
-    if not delete_zt_policy(db, policy_id):
+async def delete_zt(policy_id: uuid.UUID, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    if not delete_zt_policy(db, policy_id, verified_tenant):
         raise HTTPException(status_code=404, detail="Policy not found")
     return {"message": "Policy deleted"}
 
@@ -293,9 +293,9 @@ async def get_ca(policy_id: uuid.UUID, request: Request, verified_tenant: str = 
     return policy
 
 @app.put("/api/v1/security/conditional-access/{policy_id}", response_model=ConditionalAccessResponse, tags=["Conditional Access"])
-async def update_ca(policy_id: uuid.UUID, payload: ConditionalAccessUpdate, db: Session = Depends(get_db)):
+async def update_ca(policy_id: uuid.UUID, payload: ConditionalAccessUpdate, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
     try:
-        updated = update_ca_policy(db, policy_id, payload.model_dump(exclude_unset=True))
+        updated = update_ca_policy(db, policy_id, payload.model_dump(exclude_unset=True), verified_tenant)
     except MassAssignmentError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not updated:
@@ -303,8 +303,8 @@ async def update_ca(policy_id: uuid.UUID, payload: ConditionalAccessUpdate, db: 
     return updated
 
 @app.delete("/api/v1/security/conditional-access/{policy_id}", tags=["Conditional Access"])
-async def delete_ca(policy_id: uuid.UUID, db: Session = Depends(get_db)):
-    if not delete_ca_policy(db, policy_id):
+async def delete_ca(policy_id: uuid.UUID, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    if not delete_ca_policy(db, policy_id, verified_tenant):
         raise HTTPException(status_code=404, detail="Policy not found")
     return {"message": "Policy deleted"}
 
@@ -356,7 +356,7 @@ async def get_pam_role(role_id: uuid.UUID, request: Request, verified_tenant: st
 async def request_pam(payload: PrivilegedAccessRequest, request: Request, db: Session = Depends(get_db)):
     check_body_tenant(request, payload.tenant_id)
     role = get_privileged_role(db, payload.role_id)
-    if not role:
+    if not role or role.tenant_id != payload.tenant_id:
         raise HTTPException(status_code=404, detail="Role not found")
     if role.allowed_requester_roles and payload.requester_role not in role.allowed_requester_roles:
         logger.warning("pam.role_escalation_denied", extra={"user_id": payload.user_id, "role_id": str(payload.role_id), "requester_role": payload.requester_role})
@@ -371,18 +371,21 @@ async def list_pam_requests(request: Request, tenant_id: Optional[str] = Query(N
     return list_privileged_access(db, resolve_tenant(tenant_id, verified_tenant), user_id, status, page, page_size)
 
 @app.post("/api/v1/security/pam/requests/{grant_id}/approve", response_model=PrivilegedAccessResponse, tags=["PAM"])
-async def approve_pam(grant_id: uuid.UUID, approved_by: str = Query(...), db: Session = Depends(get_db)):
-    grant = db.query(PrivilegedAccess).filter(PrivilegedAccess.id == grant_id).first()
+async def approve_pam(grant_id: uuid.UUID, approved_by: str = Query(...), verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    grant = db.query(PrivilegedAccess).filter(
+        PrivilegedAccess.id == grant_id,
+        PrivilegedAccess.tenant_id == verified_tenant,
+    ).first()
     if not grant:
         raise HTTPException(status_code=404, detail="Grant not found")
     if grant.user_id == approved_by:
         logger.warning("pam.self_approval_denied", extra={"grant_id": str(grant_id), "user_id": grant.user_id})
         raise HTTPException(status_code=403, detail="Cannot approve your own privileged access request")
-    return approve_privileged_access(db, grant_id, approved_by)
+    return approve_privileged_access(db, grant_id, approved_by, verified_tenant)
 
 @app.post("/api/v1/security/pam/requests/{grant_id}/revoke", tags=["PAM"])
-async def revoke_pam(grant_id: uuid.UUID, db: Session = Depends(get_db)):
-    if not revoke_privileged_access(db, grant_id):
+async def revoke_pam(grant_id: uuid.UUID, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    if not revoke_privileged_access(db, grant_id, verified_tenant):
         raise HTTPException(status_code=404, detail="Grant not found")
     return {"message": "Access revoked"}
 
@@ -406,9 +409,9 @@ async def get_data_class(dc_id: uuid.UUID, request: Request, verified_tenant: st
     return dc
 
 @app.post("/api/v1/security/data-classification/{dc_id}/classify", tags=["Data Classification"])
-async def classify_resource_endpoint(dc_id: uuid.UUID, resource_data: dict, db: Session = Depends(get_db)):
+async def classify_resource_endpoint(dc_id: uuid.UUID, resource_data: dict, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
     dc = get_data_classification(db, dc_id)
-    if not dc:
+    if not dc or dc.tenant_id != verified_tenant:
         raise HTTPException(status_code=404, detail="Classification not found")
     return classify_resource(dc, resource_data)
 
@@ -444,8 +447,8 @@ async def report_dlp_incident_endpoint(payload: DLPIncidentCreate, request: Requ
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.put("/api/v1/security/dlp/incidents/{incident_id}/status", response_model=DLPIncidentResponse, tags=["DLP"])
-async def update_dlp_incident_endpoint(incident_id: uuid.UUID, status: str = Query(...), db: Session = Depends(get_db)):
-    updated = update_dlp_incident(db, incident_id, status)
+async def update_dlp_incident_endpoint(incident_id: uuid.UUID, status: str = Query(...), verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    updated = update_dlp_incident(db, incident_id, status, verified_tenant)
     if not updated:
         raise HTTPException(status_code=404, detail="Incident not found")
     return updated
@@ -461,12 +464,12 @@ async def create_key(payload: EncryptionKeyCreate, db: Session = Depends(get_db)
     return create_encryption_key(db, payload.model_dump())
 
 @app.post("/api/v1/security/encryption-keys/{key_id}/rotate", tags=["Encryption Keys"])
-async def rotate_key(key_id: str, payload: dict, db: Session = Depends(get_db)):
+async def rotate_key(key_id: str, payload: dict, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
     allowed_rotate_fields = {"algorithm", "purpose", "expires_at", "key_id"}
     unknown = [k for k in payload.keys() if k not in allowed_rotate_fields]
     if unknown:
         raise HTTPException(status_code=400, detail=f"Unknown or read-only fields: {', '.join(sorted(unknown))}")
-    result = rotate_encryption_key(db, key_id, payload)
+    result = rotate_encryption_key(db, key_id, payload, verified_tenant)
     if "error" in result:
         raise HTTPException(status_code=404, detail=result["error"])
     return result
@@ -485,9 +488,9 @@ async def create_residency(payload: DataResidencyCreate, db: Session = Depends(g
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/v1/security/data-residency/{policy_id}/check", tags=["Data Residency"])
-async def check_residency(policy_id: uuid.UUID, target_region: str = Query(...), db: Session = Depends(get_db)):
+async def check_residency(policy_id: uuid.UUID, target_region: str = Query(...), verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
     from crud import get_data_residency
-    policy = get_data_residency(db, policy_id)
+    policy = get_data_residency(db, policy_id, verified_tenant)
     if not policy:
         raise HTTPException(status_code=404, detail="Policy not found")
     return check_data_residency(policy, target_region)
@@ -503,15 +506,15 @@ async def start_recording(payload: SessionRecordingCreate, request: Request, db:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/v1/security/session-recordings/{recording_id}/stop", response_model=SessionRecordingResponse, tags=["Session Recording"])
-async def stop_recording(recording_id: uuid.UUID, db: Session = Depends(get_db)):
-    recording = stop_session_recording(db, recording_id)
+async def stop_recording(recording_id: uuid.UUID, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    recording = stop_session_recording(db, recording_id, verified_tenant)
     if not recording:
         raise HTTPException(status_code=404, detail="Recording not found")
     return recording
 
 @app.post("/api/v1/security/session-recordings/{recording_id}/events", response_model=SessionRecordingResponse, tags=["Session Recording"])
-async def add_event(recording_id: uuid.UUID, event: SessionRecordingEvent, db: Session = Depends(get_db)):
-    recording = add_session_event(db, recording_id, event.model_dump())
+async def add_event(recording_id: uuid.UUID, event: SessionRecordingEvent, verified_tenant: str = Depends(get_tenant), db: Session = Depends(get_db)):
+    recording = add_session_event(db, recording_id, event.model_dump(), verified_tenant)
     if not recording:
         raise HTTPException(status_code=404, detail="Recording not found")
     return recording
