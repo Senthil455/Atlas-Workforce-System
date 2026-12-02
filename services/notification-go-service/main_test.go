@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // The broker fan-in used to default a missing tenant_id to "default" and store
@@ -1634,4 +1635,84 @@ func TestRunDigestCycle_FailedSendReleasesReservation(t *testing.T) {
 	if n := runDigestCycle(noon.Add(time.Minute)); n != 1 {
 		t.Errorf("expected the retry to send after the reservation was released, got %d", n)
 	}
+}
+
+// --- Slow WebSocket clients -----------------------------------------------
+
+func TestDispatchBroadcast_DropsOldestForSlowClient(t *testing.T) {
+	isolateNotificationState(t)
+
+	slow := &Client{send: make(chan []byte, 2), tenantID: "tenant-a"}
+	clients[slow] = true
+
+	dispatchBroadcast(BroadcastMessage{TenantID: "tenant-a", Realtime: true, Payload: []byte("first")})
+	dispatchBroadcast(BroadcastMessage{TenantID: "tenant-a", Realtime: true, Payload: []byte("second")})
+	// The third enqueue finds a full buffer and must keep the newest message.
+	dispatchBroadcast(BroadcastMessage{TenantID: "tenant-a", Realtime: true, Payload: []byte("third")})
+
+	if got := len(slow.send); got != 2 {
+		t.Fatalf("expected the buffer to stay bounded at 2, got %d", got)
+	}
+	if got := string(<-slow.send); got != "second" {
+		t.Errorf("expected the oldest message to be dropped, got %q", got)
+	}
+	if got := string(<-slow.send); got != "third" {
+		t.Errorf("expected the newest message to be queued, got %q", got)
+	}
+	if slow.drops == 0 {
+		t.Error("expected the drop to be recorded on the client")
+	}
+}
+
+func TestDispatchBroadcast_HealthyClientsUnaffectedBySlowPeer(t *testing.T) {
+	isolateNotificationState(t)
+
+	slow := &Client{send: make(chan []byte, 1), tenantID: "tenant-a"}
+	healthy := &Client{send: make(chan []byte, 4), tenantID: "tenant-a"}
+	slow.send <- []byte("stuck")
+	clients[slow] = true
+	clients[healthy] = true
+
+	skipped := dispatchBroadcast(BroadcastMessage{TenantID: "tenant-a", Realtime: true, Payload: []byte("ping")})
+	if skipped != 0 {
+		t.Errorf("expected the slow peer to keep its newest message rather than be skipped, got %d", skipped)
+	}
+	if len(healthy.send) != 1 {
+		t.Errorf("expected the healthy client to receive the message, queued %d", len(healthy.send))
+	}
+}
+
+func TestDispatchBroadcast_ClosesChronicallySlowClient(t *testing.T) {
+	isolateNotificationState(t)
+
+	previous := maxConsecutiveDrops
+	maxConsecutiveDrops = 3
+	defer func() { maxConsecutiveDrops = previous }()
+
+	slow := &Client{send: make(chan []byte, 1), tenantID: "tenant-a"}
+	slow.send <- []byte("stuck")
+	clients[slow] = true
+
+	for i := 0; i < 3; i++ {
+		dispatchBroadcast(BroadcastMessage{TenantID: "tenant-a", Realtime: true, Payload: []byte("ping")})
+	}
+	if !slow.closed {
+		t.Error("expected the connection to be closed after consecutive drops")
+	}
+	if skipped := dispatchBroadcast(BroadcastMessage{TenantID: "tenant-a", Realtime: true, Payload: []byte("after")}); skipped != 1 {
+		t.Errorf("expected a closed client to be counted as skipped, got %d", skipped)
+	}
+}
+
+func TestWebSocketDroppedMessagesMetricRegistered(t *testing.T) {
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() == "atlas_ws_dropped_messages_total" {
+			return
+		}
+	}
+	t.Error("expected atlas_ws_dropped_messages_total to be exported")
 }

@@ -69,6 +69,14 @@ var (
 		},
 		[]string{"method", "path"},
 	)
+	// wsDroppedMessages counts messages discarded for slow WebSocket clients
+	// rather than letting one peer apply backpressure to the broadcast loop.
+	wsDroppedMessages = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Name: "atlas_ws_dropped_messages_total",
+			Help: "WebSocket messages dropped for slow clients",
+		},
+	)
 	pathParamPattern = regexp.MustCompile(`/[0-9a-fA-F-]{36}|/\d+`)
 )
 
@@ -76,6 +84,7 @@ func init() {
 	prometheus.MustRegister(httpRequestCount)
 	prometheus.MustRegister(httpRequestDuration)
 	prometheus.MustRegister(httpRequestsInProgress)
+	prometheus.MustRegister(wsDroppedMessages)
 }
 
 var upgrader = websocket.Upgrader{
@@ -109,13 +118,77 @@ type Notification struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// Client represents a connected WebSocket client
+// Client represents a connected WebSocket client. send is bounded so the
+// broadcaster never blocks on a slow socket; enqueueMu serialises enqueue
+// against close.
 type Client struct {
 	conn     *websocket.Conn
 	send     chan []byte
 	tenantID string
 	userID   string
 	clientIP string
+
+	enqueueMu sync.Mutex
+	drops     int
+	closed    bool
+}
+
+// maxConsecutiveDrops is how many messages in a row a client may miss before
+// its connection is considered dead and closed.
+var maxConsecutiveDrops = 50
+
+// enqueue adds a message without blocking. When the buffer is full the oldest
+// message is dropped for that client and the newest is kept, so a slow peer
+// degrades on its own instead of delaying healthy peers. Returns false when
+// the client is closed or was closed by this call.
+func (c *Client) enqueue(msg []byte) bool {
+	c.enqueueMu.Lock()
+	defer c.enqueueMu.Unlock()
+	if c.closed {
+		return false
+	}
+	select {
+	case c.send <- msg:
+		c.drops = 0
+		return true
+	default:
+	}
+	// Drop the oldest queued message, then retry once.
+	select {
+	case <-c.send:
+	default:
+	}
+	select {
+	case c.send <- msg:
+	default:
+	}
+	c.drops++
+	wsDroppedMessages.Inc()
+	if c.drops >= maxConsecutiveDrops {
+		c.closeLocked()
+		return false
+	}
+	return true
+}
+
+// closeLocked marks the client closed and closes its send channel. Callers
+// hold enqueueMu.
+func (c *Client) closeLocked() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	close(c.send)
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}
+
+// closeSend is safe to call from several goroutines and only wins once.
+func (c *Client) closeSend() {
+	c.enqueueMu.Lock()
+	defer c.enqueueMu.Unlock()
+	c.closeLocked()
 }
 
 type BroadcastMessage struct {
@@ -344,8 +417,8 @@ func (c *Client) readPump() {
 	defer func() {
 		mutex.Lock()
 		delete(clients, c)
-		close(c.send)
 		mutex.Unlock()
+		c.closeSend()
 		releaseConnection(c.clientIP)
 		_ = c.conn.Close()
 	}()
@@ -486,9 +559,7 @@ func dispatchBroadcast(msg BroadcastMessage) int {
 	mutex.Unlock()
 	skipped := 0
 	for _, client := range targets {
-		select {
-		case client.send <- msg.Payload:
-		default:
+		if !client.enqueue(msg.Payload) {
 			skipped++
 		}
 	}
