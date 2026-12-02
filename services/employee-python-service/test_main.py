@@ -610,3 +610,98 @@ async def test_search_treats_regex_metacharacters_literally(client):
     employees_collection.find_one = AsyncMock(return_value=None)
     response = await client.get("/employees", params={"search": "a.b"})
     assert response.status_code == 200
+
+
+# ------------------------------------------------
+# Bulk onboarding import
+# ------------------------------------------------
+def _bulk_row(email: str, **overrides) -> dict:
+    row = {
+        "name": "Bulk Employee",
+        "department": "Engineering",
+        "position": "Engineer",
+        "email": email,
+    }
+    row.update(overrides)
+    return row
+
+
+@pytest.mark.asyncio
+async def test_bulk_import_clean_batch(client, mock_mongodb):
+    response = await client.post(
+        "/employees/bulk",
+        json={"employees": [_bulk_row("a@example.com"), _bulk_row("b@example.com")]},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["accepted"] == 2
+    assert data["rejected"] == 0
+    assert data["errors"] == []
+    assert mock_mongodb.insert_one.await_count == 2
+    for call in mock_mongodb.insert_one.await_args_list:
+        assert call.args[0]["tenant_id"] == "test-tenant"
+
+
+@pytest.mark.asyncio
+async def test_bulk_import_rejects_duplicate_in_payload(client, mock_mongodb):
+    response = await client.post(
+        "/employees/bulk",
+        json={"employees": [_bulk_row("dup@example.com"), _bulk_row("dup@example.com")]},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["accepted"] == 1
+    assert data["rejected"] == 1
+    assert data["errors"][0]["row"] == 2
+    assert "duplicate in payload" in data["errors"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_import_reports_existing_database_email(client, mock_mongodb):
+    mock_mongodb.insert_one.side_effect = pymongo.errors.DuplicateKeyError("dup")
+    response = await client.post(
+        "/employees/bulk",
+        json={"employees": [_bulk_row("existing@example.com")]},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["accepted"] == 0
+    assert data["rejected"] == 1
+    assert "already exists" in data["errors"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_import_reports_missing_and_invalid_fields(client, mock_mongodb):
+    incomplete = {"name": "No Email", "department": "Ops", "position": "Analyst"}
+    response = await client.post(
+        "/employees/bulk",
+        json={"employees": [incomplete, _bulk_row("bad-address")]},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["accepted"] == 0
+    assert data["rejected"] == 2
+    reasons = {error["row"]: error["reason"] for error in data["errors"]}
+    assert "email" in reasons[1]
+    assert "email" in reasons[2]
+    assert mock_mongodb.insert_one.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_bulk_import_rejects_oversized_batch(client, mock_mongodb):
+    rows = [_bulk_row(f"user{i}@example.com") for i in range(501)]
+    response = await client.post("/employees/bulk", json={"employees": rows})
+    assert response.status_code == 400
+    assert "500" in response.json()["detail"]
+    assert mock_mongodb.insert_one.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_bulk_import_ignores_row_tenant(client, mock_mongodb):
+    response = await client.post(
+        "/employees/bulk",
+        json={"employees": [_bulk_row("attacker@example.com", tenant_id="other-tenant")]},
+    )
+    assert response.status_code == 200
+    inserted = mock_mongodb.insert_one.await_args.args[0]
+    assert inserted["tenant_id"] == "test-tenant"
