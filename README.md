@@ -200,12 +200,13 @@ Atlas is a full‑stack HRMS platform built with **4 backend runtimes** (Node.js
 - `POST /logout` — Revoke refresh token
 
 ### Employee Service (`:8001`)
-- `GET /employees` — Paginated list with literal search (max 200 characters; regex metacharacters are escaped)
+- `GET /employees` — Paginated list with literal search (max 200 characters; regex metacharacters are escaped); `include_deleted=true` is available to HR and auditors
 - `GET /employees/{email}` — Get by email
 - `POST /employees` — Create employee
 - `POST /employees/bulk` — Import up to 500 employees per request with per-row outcomes
 - `PUT /employees/{email}` — Update employee
-- `DELETE /employees/{email}` — Delete employee
+- `DELETE /employees/{email}` — Soft-delete employee (record stays queryable; email remains reserved)
+- `POST /employees/{email}/restore` — Restore a soft-deleted employee (HR/auditor only)
 
 ### Payroll Service (`:8002`)
 - `GET /api/payroll` — All payroll records

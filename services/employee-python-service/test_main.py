@@ -341,7 +341,7 @@ async def test_my_profile_reads_only_the_verified_identity(mock_mongodb):
     assert resp.status_code == 200
     assert resp.json()["email"] == "jane@acme.io"
     query = mock_mongodb.find_one.call_args[0][0]
-    assert query == {"email": "jane@acme.io", "tenant_id": "test-tenant"}
+    assert query == {"email": "jane@acme.io", "tenant_id": "test-tenant", "deleted_at": None}
 
 
 @pytest.mark.asyncio
@@ -374,7 +374,7 @@ async def test_my_profile_update_is_scoped_to_the_verified_identity(mock_mongodb
 
     filter_arg = mock_mongodb.update_one.call_args[0][0]
     update_arg = mock_mongodb.update_one.call_args[0][1]
-    assert filter_arg == {"email": "jane@acme.io", "tenant_id": "test-tenant"}
+    assert filter_arg == {"email": "jane@acme.io", "tenant_id": "test-tenant", "deleted_at": None}
     assert set(update_arg["$set"].keys()) == {"name", "phone"}
 
 
@@ -427,7 +427,7 @@ async def test_hierarchy_admin_sees_whole_tenant_tree(mock_mongodb):
     assert bob["direct_reports"] == 1
     assert bob["total_reports"] == 1
     # Tenant comes from the verified token; the query must stay tenant-scoped.
-    assert mock_mongodb.find.call_args[0][0] == {"tenant_id": "test-tenant"}
+    assert mock_mongodb.find.call_args[0][0] == {"tenant_id": "test-tenant", "deleted_at": None}
 
 
 @pytest.mark.asyncio
@@ -705,3 +705,107 @@ async def test_bulk_import_ignores_row_tenant(client, mock_mongodb):
     assert response.status_code == 200
     inserted = mock_mongodb.insert_one.await_args.args[0]
     assert inserted["tenant_id"] == "test-tenant"
+
+
+# ------------------------------------------------
+# Soft delete / restore
+# ------------------------------------------------
+def _role_client(role: str):
+    token = _make_internal_token(INTERNAL_JWT_SECRET, tenant_id="test-tenant", role=role)
+    return AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"x-internal-auth": token},
+    )
+
+
+@pytest.mark.asyncio
+async def test_soft_delete_hides_employee_from_lookups(client, mock_mongodb):
+    mock_mongodb.update_one = AsyncMock(return_value=SimpleNamespace(matched_count=1, modified_count=1))
+    with patch("main.publish_delete_event", AsyncMock()) as publish:
+        response = await client.delete("/employees/gone@example.com")
+    assert response.status_code == 200
+    publish.assert_awaited_once_with("gone@example.com", "test-tenant")
+
+    query, update = mock_mongodb.update_one.await_args.args
+    assert query["email"] == "gone@example.com"
+    assert query["deleted_at"] is None
+    assert "deleted_at" in update["$set"] and "deleted_by" in update["$set"]
+
+    # Mocked find_one returns None, which is what an active-only lookup sees.
+    lookup = await client.get("/employees/gone@example.com")
+    assert lookup.status_code == 404
+    query = mock_mongodb.find_one.await_args.args[0]
+    assert query["deleted_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_restore_clears_deletion_fields(mock_mongodb):
+    restored_doc = {
+        "_id": "abc123",
+        "name": "Back Again",
+        "department": "Ops",
+        "position": "Analyst",
+        "email": "back@example.com",
+        "tenant_id": "test-tenant",
+    }
+    mock_mongodb.update_one = AsyncMock(return_value=SimpleNamespace(matched_count=1, modified_count=1))
+    mock_mongodb.find_one = AsyncMock(return_value=restored_doc)
+
+    async with _role_client("hr") as hr:
+        response = await hr.post("/employees/back@example.com/restore")
+    assert response.status_code == 200
+    assert response.json()["email"] == "back@example.com"
+
+    query, update = mock_mongodb.update_one.await_args.args
+    assert query["deleted_at"] == {"$ne": None}
+    assert set(update["$unset"]) == {"deleted_at", "deleted_by"}
+
+
+@pytest.mark.asyncio
+async def test_restore_requires_privileged_role(mock_mongodb):
+    async with _role_client("employee") as employee:
+        response = await employee.post("/employees/back@example.com/restore")
+    assert response.status_code == 403
+    mock_mongodb.update_one.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restore_reports_non_deleted_employee(mock_mongodb):
+    mock_mongodb.update_one = AsyncMock(return_value=SimpleNamespace(matched_count=0, modified_count=0))
+    mock_mongodb.find_one = AsyncMock(return_value={"_id": "x", "email": "active@example.com"})
+
+    async with _role_client("admin") as admin:
+        response = await admin.post("/employees/active@example.com/restore")
+    assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_create_duplicate_email_while_deleted_conflicts(client, mock_mongodb):
+    mock_mongodb.insert_one.side_effect = pymongo.errors.DuplicateKeyError("dup")
+    response = await client.post("/employees", json=_bulk_row("deleted@example.com"))
+    assert response.status_code == 409
+    assert "already exists" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_include_deleted_requires_privileged_role(client, mock_mongodb):
+    response = await client.get("/employees", params={"include_deleted": "true"})
+    assert response.status_code == 403
+
+    async with _role_client("auditor") as auditor:
+        allowed = await auditor.get("/employees", params={"include_deleted": "true"})
+    assert allowed.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_default_listing_filters_deleted(client, mock_mongodb):
+    await client.get("/employees")
+    query = mock_mongodb.count_documents.await_args.args[0]
+    assert query["deleted_at"] is None
+
+    mock_mongodb.count_documents.reset_mock()
+    async with _role_client("hr") as hr:
+        await hr.get("/employees", params={"include_deleted": "true"})
+    query = mock_mongodb.count_documents.await_args.args[0]
+    assert "deleted_at" not in query

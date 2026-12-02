@@ -1,6 +1,7 @@
 import json
 import logging
 import uuid
+from datetime import datetime, timezone
 import random
 import hmac
 from contextvars import ContextVar
@@ -98,6 +99,11 @@ SEARCH_ALLOWED_CHARS = re.compile(r"^[a-zA-Z0-9 @._\-]+$")
 MAX_REPORTING_CHAIN = 50
 MAX_HIERARCHY_NODES = 5000
 PRIVILEGED_HIERARCHY_ROLES = {"admin", "hr"}
+# Roles allowed to list soft-deleted employees and restore them.
+SOFT_DELETE_ROLES = {"admin", "hr", "auditor"}
+# A deleted employee document keeps its email reserved: the (tenant_id, email)
+# unique index still covers it, so the address cannot be reused until restored.
+ACTIVE_ONLY = {"deleted_at": None}
 
 
 @asynccontextmanager
@@ -221,7 +227,9 @@ async def resolve_manager_reference(
     if employee_key and manager_id == employee_key:
         raise HTTPException(status_code=400, detail="An employee cannot report to themselves")
 
-    manager = await employees_collection.find_one({"email": manager_id, "tenant_id": tenant_id})
+    manager = await employees_collection.find_one(
+        {"email": manager_id, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     if not manager:
         raise HTTPException(status_code=400, detail="manager_id does not match an employee in this tenant")
 
@@ -235,7 +243,7 @@ async def resolve_manager_reference(
             break  # pre-existing cycle in stored data; not introduced by this change
         seen.add(cursor_email)
         parent = await employees_collection.find_one(
-            {"email": cursor_email, "tenant_id": tenant_id},
+            {"email": cursor_email, "tenant_id": tenant_id, **ACTIVE_ONLY},
             {"manager_id": 1},
         )
         if not parent:
@@ -336,7 +344,7 @@ async def load_hierarchy_records(tenant_id: str) -> List[dict]:
     """Load the flat reporting rows for a tenant, capped for safety."""
     records = []
     cursor = employees_collection.find(
-        {"tenant_id": tenant_id},
+        {"tenant_id": tenant_id, **ACTIVE_ONLY},
         {"_id": 0, "email": 1, "name": 1, "department": 1, "position": 1, "manager_id": 1},
     ).limit(MAX_HIERARCHY_NODES)
     async for record in cursor:
@@ -566,11 +574,17 @@ async def get_employees(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(10, ge=1, le=100, description="Items per page"),
     search: Optional[str] = Query(None, description="Search by name, email, department, or position"),
+    include_deleted: bool = Query(False, description="Include soft-deleted employees (HR/auditor only)"),
 ):
     """Retrieve a paginated, searchable list of employees scoped to a tenant."""
     tenant_id = getattr(request.state, "tenant_id", "default")
+    role = str(getattr(request.state, "user_role", "employee") or "employee").lower()
+    if include_deleted and role not in SOFT_DELETE_ROLES:
+        raise HTTPException(status_code=403, detail="Only HR and auditors may list deleted employees")
     search = validate_search_param(search)
     query = {"tenant_id": tenant_id}
+    if not include_deleted:
+        query.update(ACTIVE_ONLY)
     if search:
         pattern = re.compile(re.escape(search), re.IGNORECASE)
         query["$or"] = [{field: pattern} for field in ALLOWED_SEARCH_FIELDS]
@@ -603,7 +617,9 @@ async def get_my_employee(request: Request):
     """
     email = require_self_identity(request)
     tenant_id = getattr(request.state, "tenant_id", "default")
-    employee = await employees_collection.find_one({"email": email, "tenant_id": tenant_id})
+    employee = await employees_collection.find_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     if employee:
         return serialize_employee(employee)
     raise HTTPException(status_code=404, detail="No employee profile linked to this account")
@@ -621,7 +637,9 @@ async def update_my_employee(
     """
     email = require_self_identity(request)
     tenant_id = getattr(request.state, "tenant_id", "default")
-    existing = await employees_collection.find_one({"email": email, "tenant_id": tenant_id})
+    existing = await employees_collection.find_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     if not existing:
         raise HTTPException(status_code=404, detail="No employee profile linked to this account")
 
@@ -630,10 +648,12 @@ async def update_my_employee(
         raise HTTPException(status_code=400, detail="No fields to update")
 
     await employees_collection.update_one(
-        {"email": email, "tenant_id": tenant_id},
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY},
         {"$set": update_data},
     )
-    updated = await employees_collection.find_one({"email": email, "tenant_id": tenant_id})
+    updated = await employees_collection.find_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     log_event("info", "employee.self_updated", tenant_id=tenant_id, fields=sorted(update_data.keys()))
     return serialize_employee(updated)
 
@@ -689,7 +709,9 @@ async def get_employee(request: Request, email: str):
     """Fetch a single employee by their email address within a tenant scope."""
     validate_email_param(email)
     tenant_id = getattr(request.state, "tenant_id", "default")
-    employee = await employees_collection.find_one({"email": email, "tenant_id": tenant_id})
+    employee = await employees_collection.find_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     if employee:
         return serialize_employee(employee)
     await asyncio.sleep(random.uniform(0, 0.05))
@@ -830,7 +852,9 @@ async def update_employee(
     """Update an existing employee's details. Email change is validated for uniqueness."""
     validate_email_param(email)
     tenant_id = getattr(request.state, "tenant_id", "default")
-    existing = await employees_collection.find_one({"email": email, "tenant_id": tenant_id})
+    existing = await employees_collection.find_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     if not existing:
         raise HTTPException(status_code=404, detail="Employee not found")
 
@@ -865,11 +889,13 @@ async def update_employee(
         update_doc["$unset"] = {"manager_id": ""}
 
     await employees_collection.update_one(
-        {"email": email, "tenant_id": tenant_id},
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY},
         update_doc
     )
 
-    updated = await employees_collection.find_one({"email": update_data.get("email", email), "tenant_id": tenant_id})
+    updated = await employees_collection.find_one(
+        {"email": update_data.get("email", email), "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
     return serialize_employee(updated)
 
 
@@ -878,14 +904,54 @@ async def delete_employee(
     request: Request,
     email: str,
 ):
-    """Permanently delete an employee record."""
+    """Soft-delete an employee so payroll, audit and compliance can still read it."""
     validate_email_param(email)
     tenant_id = getattr(request.state, "tenant_id", "default")
-    result = await employees_collection.delete_one({"email": email, "tenant_id": tenant_id})
-    if result.deleted_count == 0:
+    actor = str(getattr(request.state, "user_id", "") or "")
+    result = await employees_collection.update_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY},
+        {"$set": {
+            "deleted_at": datetime.now(timezone.utc).isoformat(),
+            "deleted_by": actor,
+        }},
+    )
+    if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Employee not found")
+    log_event("info", "employee.deleted", tenant_id=tenant_id, email=email, actor=actor)
     await publish_delete_event(email, tenant_id)
     return {"message": "Employee deleted successfully"}
+
+
+@app.post("/employees/{email}/restore", response_model=EmployeeSchema, tags=["employees"], summary="Restore employee")
+async def restore_employee(
+    request: Request,
+    email: str,
+):
+    """Clear the soft-deletion fields on a deleted employee."""
+    validate_email_param(email)
+    tenant_id = getattr(request.state, "tenant_id", "default")
+    role = str(getattr(request.state, "user_role", "employee") or "employee").lower()
+    if role not in SOFT_DELETE_ROLES:
+        raise HTTPException(status_code=403, detail="Only HR and auditors may restore employees")
+    actor = str(getattr(request.state, "user_id", "") or "")
+
+    result = await employees_collection.update_one(
+        {"email": email, "tenant_id": tenant_id, "deleted_at": {"$ne": None}},
+        {"$unset": {"deleted_at": "", "deleted_by": ""}},
+    )
+    if result.modified_count == 0:
+        existing = await employees_collection.find_one(
+            {"email": email, "tenant_id": tenant_id}
+        )
+        if not existing:
+            raise HTTPException(status_code=404, detail="Employee not found")
+        raise HTTPException(status_code=409, detail="Employee is not deleted")
+
+    restored = await employees_collection.find_one(
+        {"email": email, "tenant_id": tenant_id, **ACTIVE_ONLY}
+    )
+    log_event("info", "employee.restored", tenant_id=tenant_id, email=email, actor=actor)
+    return serialize_employee(restored)
 
 
 if __name__ == "__main__":
