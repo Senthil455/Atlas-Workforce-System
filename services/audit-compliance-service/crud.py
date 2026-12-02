@@ -489,8 +489,18 @@ def create_policy(db: Session, data: dict[str, Any]) -> CompliancePolicy:
     return policy
 
 
-def update_policy(db: Session, policy_id: UUID, data: dict[str, Any]) -> Optional[CompliancePolicy]:
-    policy = get_policy(db, policy_id)
+def update_policy(
+    db: Session, policy_id: UUID, data: dict[str, Any], tenant_id: str
+) -> Optional[CompliancePolicy]:
+    tenant_id = _require_tenant(tenant_id)
+    policy = (
+        db.query(CompliancePolicy)
+        .filter(
+            CompliancePolicy.id == policy_id,
+            CompliancePolicy.tenant_id == tenant_id,
+        )
+        .first()
+    )
     if not policy:
         return None
     apply_updates(policy, data, COMPLIANCE_POLICY_UPDATE_FIELDS)
@@ -500,8 +510,16 @@ def update_policy(db: Session, policy_id: UUID, data: dict[str, Any]) -> Optiona
     return policy
 
 
-def delete_policy(db: Session, policy_id: UUID) -> bool:
-    policy = get_policy(db, policy_id)
+def delete_policy(db: Session, policy_id: UUID, tenant_id: str) -> bool:
+    tenant_id = _require_tenant(tenant_id)
+    policy = (
+        db.query(CompliancePolicy)
+        .filter(
+            CompliancePolicy.id == policy_id,
+            CompliancePolicy.tenant_id == tenant_id,
+        )
+        .first()
+    )
     if not policy:
         return False
     db.delete(policy)

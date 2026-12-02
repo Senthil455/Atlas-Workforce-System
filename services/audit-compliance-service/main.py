@@ -594,10 +594,13 @@ async def create_compliance_policy(
 async def update_compliance_policy(
     policy_id: UUID,
     payload: CompliancePolicyUpdate,
+    verified_tenant: str = Depends(get_tenant),
     db: Session = Depends(get_db),
 ):
     try:
-        updated = update_policy(db, policy_id, payload.model_dump(exclude_unset=True))
+        updated = update_policy(
+            db, policy_id, payload.model_dump(exclude_unset=True), verified_tenant
+        )
     except MassAssignmentError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not updated:
@@ -612,9 +615,10 @@ async def update_compliance_policy(
 )
 async def delete_compliance_policy(
     policy_id: UUID,
+    verified_tenant: str = Depends(get_tenant),
     db: Session = Depends(get_db),
 ):
-    if not delete_policy(db, policy_id):
+    if not delete_policy(db, policy_id, verified_tenant):
         raise HTTPException(status_code=404, detail="Policy not found")
     return MessageResponse(message="Policy deleted successfully")
 
