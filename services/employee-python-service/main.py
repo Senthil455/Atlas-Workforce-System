@@ -5,8 +5,8 @@ import random
 import hmac
 from contextvars import ContextVar
 from fastapi import FastAPI, HTTPException, Body, Query, Header, Depends, Request
-from pydantic import BaseModel, Field
-from typing import List, Optional
+from pydantic import BaseModel, Field, ValidationError
+from typing import Any, List, Optional
 import os
 import math
 import re
@@ -448,6 +448,30 @@ class EmployeeSchema(BaseModel):
         }
 
 
+# Bulk onboarding is capped so one request cannot hold the event loop or
+# exhaust the connection pool for minutes.
+MAX_BULK_EMPLOYEES = 500
+
+
+class BulkImportRequest(BaseModel):
+    employees: List[dict[str, Any]] = Field(
+        ...,
+        description=f"Employee rows to import (max {MAX_BULK_EMPLOYEES})",
+    )
+
+
+class BulkImportError(BaseModel):
+    row: int = Field(..., description="1-based position of the row in the request")
+    email: Optional[str] = None
+    reason: str
+
+
+class BulkImportResponse(BaseModel):
+    accepted: int
+    rejected: int
+    errors: List[BulkImportError] = Field(default_factory=list)
+
+
 class PaginatedEmployees(BaseModel):
     items: List[EmployeeSchema]
     total: int
@@ -699,6 +723,102 @@ async def create_employee(
         raise HTTPException(
             status_code=409, detail="Employee with this email already exists in this tenant"
         )
+
+
+@app.post("/employees/bulk", response_model=BulkImportResponse, tags=["employees"], summary="Bulk import employees")
+async def bulk_create_employees(
+    request: Request,
+    payload: BulkImportRequest = Body(...),
+):
+    """Import up to 500 employee rows, reporting failures per row.
+
+    Rows are inserted individually, so a bad row does not discard the good
+    ones. Each row goes through the same schema validation, field whitelist
+    and manager checks as the single-create endpoint, and the batch emits one
+    audit event with the accepted/rejected counts.
+    """
+    tenant_id = getattr(request.state, "tenant_id", "default")
+    rows = payload.employees
+    if not rows:
+        raise HTTPException(status_code=400, detail="employees cannot be empty")
+    if len(rows) > MAX_BULK_EMPLOYEES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"employees cannot exceed {MAX_BULK_EMPLOYEES} rows",
+        )
+
+    accepted = 0
+    errors: List[BulkImportError] = []
+    seen_emails: dict[str, int] = {}
+
+    for index, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            errors.append(BulkImportError(row=index, reason="row must be an object"))
+            continue
+
+        raw_email = row.get("email")
+        email = raw_email if isinstance(raw_email, str) else None
+        try:
+            employee = EmployeeSchema.model_validate(row)
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            field = ".".join(str(part) for part in first.get("loc", ())) or "row"
+            errors.append(BulkImportError(
+                row=index,
+                email=email,
+                reason=f"{field}: {first.get('msg', 'invalid value')}",
+            ))
+            continue
+
+        if employee.email in seen_emails:
+            errors.append(BulkImportError(
+                row=index,
+                email=employee.email,
+                reason=f"duplicate in payload (first seen at row {seen_emails[employee.email]})",
+            ))
+            continue
+        seen_emails[employee.email] = index
+
+        employee_dict = employee.model_dump(by_alias=True, exclude_none=True)
+        employee_dict.pop("_id", None)
+        employee_dict.pop("tenant_id", None)
+        employee_dict["tenant_id"] = tenant_id
+
+        manager_id = str(employee_dict.get("manager_id") or "").strip()
+        if manager_id:
+            try:
+                employee_dict["manager_id"] = await resolve_manager_reference(
+                    tenant_id, manager_id, employee_email=employee.email
+                )
+            except HTTPException as exc:
+                errors.append(BulkImportError(
+                    row=index, email=employee.email, reason=str(exc.detail)
+                ))
+                continue
+        else:
+            employee_dict.pop("manager_id", None)
+
+        try:
+            await employees_collection.insert_one(employee_dict)
+        except pymongo.errors.DuplicateKeyError:
+            errors.append(BulkImportError(
+                row=index,
+                email=employee.email,
+                reason="email already exists in this tenant",
+            ))
+            continue
+        accepted += 1
+
+    log_event(
+        "info",
+        "employee.bulk_import",
+        tenant_id=tenant_id,
+        actor=getattr(request.state, "user_id", ""),
+        requested=len(rows),
+        accepted=accepted,
+        rejected=len(errors),
+    )
+    return BulkImportResponse(accepted=accepted, rejected=len(errors), errors=errors)
 
 
 @app.put("/employees/{email}", response_model=EmployeeSchema, tags=["employees"], summary="Update employee")
