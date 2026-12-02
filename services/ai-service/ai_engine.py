@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -110,16 +111,44 @@ def _generate_dashboard(focus: str, department: str = "") -> dict:
     }
 
 
+# Predictions are deterministic heuristic estimates, not the output of a
+# trained model. Seeding from the request keeps repeated calls stable while
+# the `method` field tells clients what the numbers actually are.
+MODEL_BASIS = "deterministic_heuristic_estimate"
+
+
+def _stable_rng(*parts: Any) -> random.Random:
+    """Return a PRNG seeded from the request inputs only.
+
+    The same inputs always produce the same output, so refreshing a
+    dashboard no longer changes a risk score or a forecast.
+    """
+    key = "|".join("" if part is None else str(part) for part in parts)
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return random.Random(int.from_bytes(digest[:8], "big"))
+
+
+def _parse_iso_date(value: str) -> datetime:
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid date '{value}': expected YYYY-MM-DD"
+        ) from exc
+
+
 def _predict_attrition(employee_id: str = "", department: str = "", months: int = 6) -> dict:
-    probability = round(random.uniform(0.05, 0.45), 3)
+    rng = _stable_rng("attrition", employee_id, department, months)
+    probability = round(rng.uniform(0.05, 0.45), 3)
     factors = [
-        {"factor": "Job Satisfaction", "weight": round(random.uniform(0.1, 0.3), 2), "trend": random.choice(["declining", "stable", "improving"])},
-        {"factor": "Compensation", "weight": round(random.uniform(0.1, 0.25), 2), "trend": random.choice(["below_market", "at_market", "above_market"])},
-        {"factor": "Work-Life Balance", "weight": round(random.uniform(0.05, 0.2), 2), "trend": random.choice(["declining", "stable", "improving"])},
-        {"factor": "Career Growth", "weight": round(random.uniform(0.1, 0.2), 2), "trend": random.choice(["limited", "adequate", "good"])},
-        {"factor": "Manager Relationship", "weight": round(random.uniform(0.05, 0.15), 2), "trend": random.choice(["poor", "neutral", "good"])},
+        {"factor": "Job Satisfaction", "weight": round(rng.uniform(0.1, 0.3), 2), "trend": rng.choice(["declining", "stable", "improving"])},
+        {"factor": "Compensation", "weight": round(rng.uniform(0.1, 0.25), 2), "trend": rng.choice(["below_market", "at_market", "above_market"])},
+        {"factor": "Work-Life Balance", "weight": round(rng.uniform(0.05, 0.2), 2), "trend": rng.choice(["declining", "stable", "improving"])},
+        {"factor": "Career Growth", "weight": round(rng.uniform(0.1, 0.2), 2), "trend": rng.choice(["limited", "adequate", "good"])},
+        {"factor": "Manager Relationship", "weight": round(rng.uniform(0.05, 0.15), 2), "trend": rng.choice(["poor", "neutral", "good"])},
     ]
     return {
+        "method": MODEL_BASIS,
         "prediction": "high_risk" if probability > 0.3 else "medium_risk" if probability > 0.15 else "low_risk",
         "probability": probability,
         "risk_factors": sorted(factors, key=lambda f: f["weight"], reverse=True),
@@ -137,15 +166,17 @@ def _predict_attrition(employee_id: str = "", department: str = "", months: int 
 
 
 def _predict_burnout(employee_id: str = "", department: str = "") -> dict:
-    probability = round(random.uniform(0.05, 0.55), 3)
+    rng = _stable_rng("burnout", employee_id, department)
+    probability = round(rng.uniform(0.05, 0.55), 3)
     factors = [
-        {"factor": "Workload", "severity": random.choice(["low", "medium", "high"]), "impact": round(random.uniform(0.1, 0.35), 2)},
-        {"factor": "Overtime Hours", "severity": random.choice(["low", "medium", "high"]), "impact": round(random.uniform(0.1, 0.25), 2)},
-        {"factor": "Sleep Quality", "severity": random.choice(["low", "medium", "high"]), "impact": round(random.uniform(0.05, 0.2), 2)},
-        {"factor": "Stress Level", "severity": random.choice(["low", "medium", "high"]), "impact": round(random.uniform(0.05, 0.2), 2)},
-        {"factor": "Social Support", "severity": random.choice(["low", "medium", "high"]), "impact": round(random.uniform(0.05, 0.15), 2)},
+        {"factor": "Workload", "severity": rng.choice(["low", "medium", "high"]), "impact": round(rng.uniform(0.1, 0.35), 2)},
+        {"factor": "Overtime Hours", "severity": rng.choice(["low", "medium", "high"]), "impact": round(rng.uniform(0.1, 0.25), 2)},
+        {"factor": "Sleep Quality", "severity": rng.choice(["low", "medium", "high"]), "impact": round(rng.uniform(0.05, 0.2), 2)},
+        {"factor": "Stress Level", "severity": rng.choice(["low", "medium", "high"]), "impact": round(rng.uniform(0.05, 0.2), 2)},
+        {"factor": "Social Support", "severity": rng.choice(["low", "medium", "high"]), "impact": round(rng.uniform(0.05, 0.15), 2)},
     ]
     return {
+        "method": MODEL_BASIS,
         "prediction": "high_risk" if probability > 0.35 else "medium_risk" if probability > 0.18 else "low_risk",
         "probability": probability,
         "risk_factors": sorted(factors, key=lambda f: f["impact"], reverse=True),
@@ -162,14 +193,16 @@ def _predict_burnout(employee_id: str = "", department: str = "") -> dict:
 
 
 def _predict_promotion(employee_id: str = "", department: str = "") -> dict:
-    probability = round(random.uniform(0.1, 0.8), 3)
+    rng = _stable_rng("promotion", employee_id, department)
+    probability = round(rng.uniform(0.1, 0.8), 3)
     factors = [
-        {"factor": "Performance Score", "weight": random.choice(["high", "medium", "low"]), "value": round(random.uniform(3.0, 5.0), 1)},
-        {"factor": "Tenure", "weight": random.choice(["high", "medium", "low"]), "value": round(random.uniform(1, 8), 1)},
-        {"factor": "Leadership Potential", "weight": random.choice(["high", "medium", "low"]), "value": round(random.uniform(2.5, 5.0), 1)},
-        {"factor": "Skill Development", "weight": random.choice(["high", "medium", "low"]), "value": round(random.uniform(2.0, 5.0), 1)},
+        {"factor": "Performance Score", "weight": rng.choice(["high", "medium", "low"]), "value": round(rng.uniform(3.0, 5.0), 1)},
+        {"factor": "Tenure", "weight": rng.choice(["high", "medium", "low"]), "value": round(rng.uniform(1, 8), 1)},
+        {"factor": "Leadership Potential", "weight": rng.choice(["high", "medium", "low"]), "value": round(rng.uniform(2.5, 5.0), 1)},
+        {"factor": "Skill Development", "weight": rng.choice(["high", "medium", "low"]), "value": round(rng.uniform(2.0, 5.0), 1)},
     ]
     return {
+        "method": MODEL_BASIS,
         "prediction": "ready" if probability > 0.6 else "potential" if probability > 0.3 else "not_ready",
         "probability": probability,
         "factors": factors,
@@ -182,7 +215,7 @@ def _predict_promotion(employee_id: str = "", department: str = "") -> dict:
             "Focus on current role performance and skill building.",
             "Set quarterly development goals with manager.",
         ],
-        "suggested_roles": ["Senior " + role for role in random.sample(["Analyst", "Engineer", "Specialist", "Lead", "Manager"], 2)] if probability > 0.4 else [],
+        "suggested_roles": ["Senior " + role for role in rng.sample(["Analyst", "Engineer", "Specialist", "Lead", "Manager"], 2)] if probability > 0.4 else [],
     }
 
 
@@ -215,20 +248,22 @@ def _salary_recommendation(employee_id: str, role: str, experience: int, perform
 
 
 def _forecast_workforce(department: str = "", horizon: int = 12, include_attrition: bool = True, include_hiring: bool = True) -> dict:
+    rng = _stable_rng("workforce", department, horizon, include_attrition, include_hiring)
     now = datetime.now(timezone.utc)
     monthly = []
-    headcount = random.randint(50, 500)
+    headcount = rng.randint(50, 500)
     for i in range(horizon):
         month = (now.replace(day=1) + timedelta(days=32 * i)).strftime("%Y-%m")
-        attrition = random.randint(0, 5) if include_attrition else 0
-        hires = random.randint(1, 8) if include_hiring else 0
+        attrition = rng.randint(0, 5) if include_attrition else 0
+        hires = rng.randint(1, 8) if include_hiring else 0
         headcount = headcount - attrition + hires
         monthly.append({"month": month, "headcount": headcount, "hires": hires, "attrition": attrition})
     return {
+        "method": MODEL_BASIS,
         "forecasts": [
             {"metric": "Headcount", "current": monthly[0]["headcount"], "projected": monthly[-1]["headcount"], "change_pct": round((monthly[-1]["headcount"] - monthly[0]["headcount"]) / monthly[0]["headcount"] * 100, 1)},
-            {"metric": "New Hires", "current": sum(m["hires"] for m in monthly[:3]), "projected": sum(m["hires"] for m in monthly[-3:]), "change_pct": round(random.uniform(-10, 20), 1)},
-            {"metric": "Attrition", "current": sum(m["attrition"] for m in monthly[:3]), "projected": sum(m["attrition"] for m in monthly[-3:]), "change_pct": round(random.uniform(-15, 15), 1)},
+            {"metric": "New Hires", "current": sum(m["hires"] for m in monthly[:3]), "projected": sum(m["hires"] for m in monthly[-3:]), "change_pct": round(rng.uniform(-10, 20), 1)},
+            {"metric": "Attrition", "current": sum(m["attrition"] for m in monthly[:3]), "projected": sum(m["attrition"] for m in monthly[-3:]), "change_pct": round(rng.uniform(-15, 15), 1)},
         ],
         "total_headcount_projection": monthly,
         "key_insights": [
@@ -236,7 +271,7 @@ def _forecast_workforce(department: str = "", horizon: int = 12, include_attriti
             f"Projected hiring demand of {sum(m['hires'] for m in monthly)} positions.",
             f"Estimated attrition of {sum(m['attrition'] for m in monthly)} employees if trends continue.",
         ],
-        "confidence": round(random.uniform(0.75, 0.95), 2),
+        "confidence": round(rng.uniform(0.75, 0.95), 2),
     }
 
 
@@ -474,20 +509,26 @@ def _detect_anomalies(data_source: str, metric: str = "", department: str = "", 
 
 
 def _optimize_shifts(department: str, date_range: list[str], current_schedule: list[dict] = None, constraints: dict = None) -> dict:
-    start = datetime.strptime(date_range[0], "%Y-%m-%d").replace(tzinfo=timezone.utc) if date_range else datetime.now(timezone.utc)
-    days = abs((datetime.strptime(date_range[1], "%Y-%m-%d").replace(tzinfo=timezone.utc) - start).days) + 1 if len(date_range) > 1 else 7
+    rng = _stable_rng("shifts", department, tuple(date_range), constraints)
+    start = _parse_iso_date(date_range[0]) if date_range else datetime.now(timezone.utc)
+    if len(date_range) > 1:
+        end = _parse_iso_date(date_range[1])
+        days = abs((end - start).days) + 1
+    else:
+        days = 7
     schedule = []
     for d in range(days):
         day = (start + timedelta(days=d)).strftime("%Y-%m-%d")
         for shift in ["Morning", "Afternoon", "Night"]:
-            staff_needed = random.randint(3, 10)
-            staff_assigned = staff_needed - random.randint(0, 2)
+            staff_needed = rng.randint(3, 10)
+            staff_assigned = staff_needed - rng.randint(0, 2)
             schedule.append({"date": day, "shift": shift, "staff_required": staff_needed, "staff_assigned": staff_assigned, "gap": staff_needed - staff_assigned})
     return {
+        "method": MODEL_BASIS,
         "optimized_schedule": schedule,
         "coverage_gaps": [s for s in schedule if s["gap"] > 0][:5],
-        "cost_savings": round(random.uniform(5000, 50000), 2),
-        "efficiency_gain": round(random.uniform(5, 25), 1),
+        "cost_savings": round(rng.uniform(5000, 50000), 2),
+        "efficiency_gain": round(rng.uniform(5, 25), 1),
     }
 
 
@@ -510,16 +551,18 @@ def _succession_plan(position: str, department: str, required_skills: list[str],
 
 
 def _budget_forecast(department: str, current_budget: float, historical: list[dict] = None, months: int = 12) -> dict:
+    rng = _stable_rng("budget", department, current_budget, months)
     now = datetime.now(timezone.utc)
     monthly = []
     running = current_budget
     for i in range(months):
         month = (now.replace(day=1) + timedelta(days=32 * i)).strftime("%Y-%m")
-        spent = round(running * random.uniform(0.05, 0.12), 2)
+        spent = round(running * rng.uniform(0.05, 0.12), 2)
         running -= spent
         monthly.append({"month": month, "budgeted": round(current_budget / months, 2), "projected": round(spent, 2), "remaining": round(max(running, 0), 2)})
     total_forecast = round(sum(m["projected"] for m in monthly), 2)
     return {
+        "method": MODEL_BASIS,
         "monthly_projections": monthly,
         "total_forecast": total_forecast,
         "variance_analysis": {
