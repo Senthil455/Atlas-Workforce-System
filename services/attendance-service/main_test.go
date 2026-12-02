@@ -135,7 +135,7 @@ func TestClockIn_MockDB(t *testing.T) {
 	app := setupTestApp()
 	app.Post("/api/attendance/clock-in", clockIn)
 
-	body := `{"employeeId": "emp-123", "localDate": "2026-09-27"}`
+	body := fmt.Sprintf(`{"employeeId": "emp-123", "localDate": %q}`, time.Now().UTC().Format("2006-01-02"))
 	req := httptest.NewRequest("POST", "/api/attendance/clock-in", bytes.NewBufferString(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := app.Test(req)

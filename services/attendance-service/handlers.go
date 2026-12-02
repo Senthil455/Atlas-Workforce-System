@@ -164,6 +164,59 @@ type ClockInReq struct {
 	UserAgent  string  `json:"userAgent"`
 }
 
+// DefaultBackfillDays bounds how far back a regular employee may record
+// attendance. Field staff submit records a few hours late, so a small window
+// is allowed; wider corrections need an administrative role.
+const DefaultBackfillDays = 7
+
+// backfillDays reads ATTENDANCE_BACKFILL_DAYS, falling back to the default
+// when unset or not a non-negative integer.
+func backfillDays() int {
+	raw := strings.TrimSpace(os.Getenv("ATTENDANCE_BACKFILL_DAYS"))
+	if raw == "" {
+		return DefaultBackfillDays
+	}
+	days, err := strconv.Atoi(raw)
+	if err != nil || days < 0 {
+		return DefaultBackfillDays
+	}
+	return days
+}
+
+// isAdminRole reports whether the caller may backfill beyond the configured
+// window.
+func isAdminRole(role string) bool {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "admin", "hr", "super_admin", "owner":
+		return true
+	}
+	return false
+}
+
+// validateClockInLocalDate rejects well-formed dates that cannot be a real
+// attendance day: more than one day in the future, or older than the backfill
+// window for non-administrative users. An empty return means the date is fine.
+func validateClockInLocalDate(localDate, role string, now time.Time) string {
+	parsed, err := time.Parse("2006-01-02", localDate)
+	if err != nil {
+		return "localDate must be YYYY-MM-DD"
+	}
+	today, err := time.Parse("2006-01-02", now.UTC().Format("2006-01-02"))
+	if err != nil {
+		return "localDate must be YYYY-MM-DD"
+	}
+	if parsed.After(today.AddDate(0, 0, 1)) {
+		return "localDate cannot be more than one day in the future"
+	}
+	if isAdminRole(role) {
+		return ""
+	}
+	if parsed.Before(today.AddDate(0, 0, -backfillDays())) {
+		return fmt.Sprintf("localDate cannot be more than %d days in the past", backfillDays())
+	}
+	return ""
+}
+
 func clockIn(c *fiber.Ctx) error {
 	var req ClockInReq
 	if err := c.BodyParser(&req); err != nil {
@@ -173,10 +226,10 @@ func clockIn(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "employeeId is required"})
 	}
 	if req.LocalDate == "" {
-		return c.Status(400).JSON(fiber.Map{"error": "localDate is required"})
+		return c.Status(400).JSON(fiber.Map{"error": "localDate is required", "code": "INVALID_LOCAL_DATE"})
 	}
-	if _, err := time.Parse("2006-01-02", req.LocalDate); err != nil {
-		return c.Status(400).JSON(fiber.Map{"error": "localDate must be YYYY-MM-DD"})
+	if msg := validateClockInLocalDate(req.LocalDate, getUserRole(c), time.Now().UTC()); msg != "" {
+		return c.Status(400).JSON(fiber.Map{"error": msg, "code": "INVALID_LOCAL_DATE"})
 	}
 
 	today := req.LocalDate
