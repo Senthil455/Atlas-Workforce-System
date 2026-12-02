@@ -67,34 +67,75 @@ func (q *DigestQueue) Total() int {
 	return total
 }
 
-// SendKeyStore remembers which digest windows already went out. Idempotency is
-// keyed by tenant, user and window bucket, so a scheduler rerun inside the same
+// SendKeyStore is the idempotency gate for digest windows. Keys are derived
+// from tenant, user and window bucket, so a scheduler rerun inside the same
 // window can never double-mail.
-type SendKeyStore struct {
+//
+// Reserve must be atomic: with several scheduler replicas only one may win a
+// given window. Mark is called only after the transport succeeded, and Release
+// drops a reservation whose send failed so the next tick can retry.
+type SendKeyStore interface {
+	Reserve(key string, ttl time.Duration) bool
+	Mark(key string, ttl time.Duration)
+	Release(key string)
+	Has(key string) bool
+}
+
+// memorySendKeysBacking is the shared data behind one or more in-memory
+// stores. A second store over the same backing simulates a process restart.
+type memorySendKeysBacking struct {
 	mu   sync.Mutex
-	keys map[string]bool
+	keys map[string]time.Time
 }
 
-func newSendKeyStore() *SendKeyStore {
-	return &SendKeyStore{keys: make(map[string]bool)}
+type memorySendKeyStore struct {
+	backing *memorySendKeysBacking
 }
 
-func (s *SendKeyStore) Has(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.keys[key]
+func newSendKeyStore() SendKeyStore {
+	return newMemorySendKeyStore(&memorySendKeysBacking{keys: make(map[string]time.Time)})
 }
 
-func (s *SendKeyStore) Mark(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.keys[key] = true
+func newMemorySendKeyStore(backing *memorySendKeysBacking) SendKeyStore {
+	return &memorySendKeyStore{backing: backing}
 }
 
-func (s *SendKeyStore) Unmark(key string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.keys, key)
+func (s *memorySendKeyStore) Reserve(key string, ttl time.Duration) bool {
+	s.backing.mu.Lock()
+	defer s.backing.mu.Unlock()
+	if expiry, ok := s.backing.keys[key]; ok && expiry.After(time.Now()) {
+		return false
+	}
+	s.backing.keys[key] = time.Now().Add(ttl)
+	return true
+}
+
+func (s *memorySendKeyStore) Mark(key string, ttl time.Duration) {
+	s.backing.mu.Lock()
+	defer s.backing.mu.Unlock()
+	s.backing.keys[key] = time.Now().Add(ttl)
+}
+
+func (s *memorySendKeyStore) Release(key string) {
+	s.backing.mu.Lock()
+	defer s.backing.mu.Unlock()
+	delete(s.backing.keys, key)
+}
+
+func (s *memorySendKeyStore) Has(key string) bool {
+	s.backing.mu.Lock()
+	defer s.backing.mu.Unlock()
+	expiry, ok := s.backing.keys[key]
+	return ok && expiry.After(time.Now())
+}
+
+// digestKeyTTL keeps a send key long enough to outlive its window: two days
+// for a daily digest and eight for a weekly one.
+func digestKeyTTL(frequency string) time.Duration {
+	if frequency == "weekly" {
+		return 8 * 24 * time.Hour
+	}
+	return 48 * time.Hour
 }
 
 // DigestEmail is the payload handed to the email transport. It deliberately
@@ -186,16 +227,20 @@ func runDigestCycle(now time.Time) int {
 			continue
 		}
 		sendKey := key + "|" + digestWindowBucket(now, prefs.DigestFrequency)
-		if sendKeys.Has(sendKey) {
+		ttl := digestKeyTTL(prefs.DigestFrequency)
+		// Reserve before sending so concurrent schedulers cannot both mail
+		// the same window. Only a successful send is marked as permanently
+		// done; a transport failure releases the reservation for a retry.
+		if !sendKeys.Reserve(sendKey, ttl) {
 			continue
 		}
 		mail := buildDigestEmail(prefs, items, sendKey)
-		sendKeys.Mark(sendKey)
 		if err := digestSender(mail); err != nil {
-			sendKeys.Unmark(sendKey)
+			sendKeys.Release(sendKey)
 			log.Printf("Digest send failed for tenant %s user %s: %v", sanitizeLogArg(tenantID), sanitizeLogArg(userID), err)
 			continue
 		}
+		sendKeys.Mark(sendKey, ttl)
 		digestQueue.Clear(key)
 		prefsStore.MarkDigestSent(tenantID, userID, now)
 		sent++

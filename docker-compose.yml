@@ -291,10 +291,12 @@ services:
     environment:
       - RABBITMQ_URL=amqp://${RABBITMQ_USER:-atlas_rabbit}:${RABBITMQ_PASS:-changeme_rabbit_pass}@rabbitmq:5672/
       - INTERNAL_JWT_SECRET=${INTERNAL_JWT_SECRET:-atlas-internal-jwt-secret-change-me}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_redis_pass}@redis:6379
     networks:
       - atlas-network
     depends_on:
       - rabbitmq
+      - redis
 
   attendance-service:
     build: ./services/attendance-service

@@ -867,6 +867,19 @@ func main() {
 		log.Fatal("FATAL: ALLOWED_ORIGINS environment variable is required")
 	}
 
+	// Digest send keys live in Redis when it is configured, so rolling
+	// updates and multiple replicas cannot re-send a window. Without Redis the
+	// in-memory store keeps single-process idempotency.
+	if redisURL := os.Getenv("REDIS_URL"); redisURL != "" {
+		redisKeys, err := newRedisSendKeyStore(redisURL)
+		if err != nil {
+			log.Printf("WARNING: REDIS_URL is set but Redis is unreachable (%v); digest idempotency falls back to this process only", err)
+		} else {
+			sendKeys = redisKeys
+			log.Println("Digest send keys backed by Redis")
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
