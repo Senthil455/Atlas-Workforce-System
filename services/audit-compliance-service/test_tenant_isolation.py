@@ -15,7 +15,8 @@ os.environ.setdefault("INTERNAL_API_KEY", "test-key")
 os.environ.setdefault("INTERNAL_JWT_SECRET", "test-secret")
 
 from main import app, get_db, get_tenant, resolve_tenant
-from crud import _require_tenant
+from crud import _require_tenant, update_policy, delete_policy
+import uuid
 
 INTERNAL_JWT_SECRET = os.environ.get("INTERNAL_JWT_SECRET", "test-secret")
 
@@ -46,6 +47,87 @@ def _mock_db():
     query.all.return_value = []
     db.query.return_value = query
     return db
+
+
+class _RecordingQuery:
+    """Query double that records the criteria passed to filter()."""
+
+    def __init__(self, rows):
+        self._rows = list(rows)
+        self.filters = []
+
+    def filter(self, *criteria):
+        self.filters.extend(criteria)
+        return self
+
+    def first(self):
+        return self._rows.pop(0) if self._rows else None
+
+
+class _RecordingDB:
+    def __init__(self, rows):
+        self.query_obj = _RecordingQuery(rows)
+        self.deleted = []
+
+    def query(self, _model):
+        return self.query_obj
+
+    def delete(self, obj):
+        self.deleted.append(obj)
+
+    def commit(self):
+        pass
+
+    def refresh(self, _obj):
+        pass
+
+
+class _Policy:
+    tenant_id = "tenant-b"
+
+    def __init__(self):
+        self.updated_at = None
+
+
+def _assert_tenant_filtered(db):
+    rendered = " ".join(str(c) for c in db.query_obj.filters)
+    assert "tenant_id" in rendered, f"expected a tenant predicate in {rendered!r}"
+
+
+def test_policy_update_is_tenant_scoped():
+    db = _RecordingDB([None])
+    assert update_policy(db, uuid.uuid4(), {"name": "x"}, "tenant-a") is None
+    _assert_tenant_filtered(db)
+
+    policy = _Policy()
+    db = _RecordingDB([policy])
+    assert update_policy(db, uuid.uuid4(), {"name": "renamed"}, "tenant-b") is policy
+    _assert_tenant_filtered(db)
+    assert policy.name == "renamed"
+
+
+def test_policy_delete_is_tenant_scoped():
+    db = _RecordingDB([None])
+    assert delete_policy(db, uuid.uuid4(), "tenant-a") is False
+    _assert_tenant_filtered(db)
+    assert db.deleted == []
+
+    policy = _Policy()
+    db = _RecordingDB([policy])
+    assert delete_policy(db, uuid.uuid4(), "tenant-b") is True
+    _assert_tenant_filtered(db)
+    assert db.deleted == [policy]
+
+
+def test_policy_writes_reject_blank_tenant():
+    for fn, args in ((update_policy, ({}, None)), (delete_policy, (None,))):
+        db = _RecordingDB([None])
+        try:
+            fn(db, uuid.uuid4(), *args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{fn.__name__} accepted a blank tenant")
 
 
 def test_require_tenant_rejects_empty():
