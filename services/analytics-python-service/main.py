@@ -16,7 +16,7 @@ import re
 import contextlib
 import functools
 from datetime import datetime, timezone
-from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi import FastAPI, HTTPException, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
@@ -62,6 +62,42 @@ CACHE_EVENTS_TOTAL = Counter(
     "Analytics cache lookups by cache and outcome",
     labelnames=["cache", "result"],
 )
+
+
+TERMINATED_STATUSES = {"terminated", "inactive", "offboarded", "deleted", "separated"}
+
+
+def _parse_termination_date(value):
+    """Parse the date prefixes the employee service emits (YYYY-MM-DD...)."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.strptime(value[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def is_active_employee(employee):
+    """Whether an employee document should count toward headcount.
+
+    The aggregate is computed from employee-service rows, so the predicate has
+    to be applied here: soft-deleted documents never count, a terminated or
+    inactive status never counts, and a termination date on or before today
+    never counts even if the status field lags behind the lifecycle service.
+    """
+    if not isinstance(employee, dict):
+        return False
+    if employee.get("deleted_at"):
+        return False
+    status = str(employee.get("status") or employee.get("employment_status") or "").strip().lower()
+    if status in TERMINATED_STATUSES:
+        return False
+    termination = employee.get("termination_date") or employee.get("terminationDate")
+    if termination:
+        parsed = _parse_termination_date(str(termination))
+        if parsed and parsed <= datetime.now(timezone.utc).date():
+            return False
+    return True
 
 
 def invalidate_department_cache(tenant_id=None):
@@ -700,20 +736,31 @@ def fetch_payroll_by_period(tenant_id, limit=6):
 
 @app.get("/analytics/department", tags=["analytics"], summary="Department headcount breakdown")
 @heavy_endpoint("analytics.department")
-def get_department_analytics(x_tenant_id: str = Header("default", alias="X-Tenant-Id")):
-    """Returns headcount grouped by department for the given tenant."""
+def get_department_analytics(
+    response: Response,
+    x_tenant_id: str = Header("default", alias="X-Tenant-Id"),
+):
+    """Returns headcount grouped by department for the given tenant.
+
+    The bare-array response is kept for existing clients; the computation
+    time travels in X-Computed-At so the dashboard can show data age.
+    """
+    response.headers["X-Computed-At"] = datetime.now(timezone.utc).isoformat()
     now = time.time()
     with department_cache_lock:
         cached = department_cache.get(x_tenant_id)
         if cached is not None and (now - department_cache_timestamp.get(x_tenant_id, 0)) < DEPARTMENT_CACHE_TTL:
+            CACHE_EVENTS_TOTAL.labels(cache="department", result="hit").inc()
             return cached
+        CACHE_EVENTS_TOTAL.labels(cache="department", result="miss").inc()
     try:
         items = fetch_tenant_employees(x_tenant_id)
-        if not items:
-            result = []
-        else:
+        result = []
+        if items:
             dept_counts = {}
             for emp in items:
+                if not is_active_employee(emp):
+                    continue
                 dept = emp.get("department", "Unknown")
                 dept_counts[dept] = dept_counts.get(dept, 0) + 1
             result = [
@@ -1593,19 +1640,39 @@ def payroll_processed_consumer():
             time.sleep(5)
 
 
+EMPLOYEE_LIFECYCLE_EVENTS = {
+    "employee.created",
+    "employee.updated",
+    "employee.terminated",
+    "employee.deleted",
+}
+
+
+def handle_employee_lifecycle_event(event):
+    """Invalidate derived headcount for a lifecycle change.
+
+    Returns True when the event was recognised. Created/updated/terminated
+    events change the department aggregate just as deletions do, so all of
+    them must drop the tenant's cached headcount rather than wait for TTL.
+    """
+    name = str(event.get("event") or "")
+    if name not in EMPLOYEE_LIFECYCLE_EVENTS:
+        return False
+    tenant_id = str(event.get("tenant_id") or "")
+    if not tenant_id:
+        return False
+    invalidate_department_cache(tenant_id)
+    logger.info(
+        "employee.lifecycle.department_cache_invalidated",
+        extra={"event": name, "tenant_id": tenant_id, "email": event.get("email", "")})
+    return True
+
+
 def employee_deletion_consumer():
     def callback(ch, method, properties, body):
         try:
             event = json.loads(body)
-            if event.get("event") == "employee.deleted":
-                email = event.get("email", "")
-                tenant_id = event.get("tenant_id", "")
-                if tenant_id:
-                    invalidate_department_cache(tenant_id)
-                logger.info(
-                    "employee.deleted.cascade",
-                    extra={"email": email, "tenant_id": tenant_id,
-                           "action": "cleanup_derived_data"})
+            handle_employee_lifecycle_event(event)
         except (json.JSONDecodeError, UnicodeDecodeError, AttributeError) as e:
             logger.warning("employee.deleted.bad_message", extra={"error": str(e), "error_type": type(e).__name__})
         except Exception:

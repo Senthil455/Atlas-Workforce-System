@@ -584,3 +584,64 @@ def test_payroll_cache_reports_hits_and_misses(monkeypatch):
     ) or 0
     assert after_miss == before_miss + 1
     assert after_hit == before_hit + 1
+
+
+# ------------------------------------------------
+# Headcount excludes terminated / deleted employees
+# ------------------------------------------------
+@pytest.mark.asyncio
+async def test_headcount_excludes_terminated_and_deleted(client, monkeypatch):
+    employees = [
+        {"department": "Engineering", "status": "active"},
+        {"department": "Engineering", "status": "terminated"},
+        {"department": "Engineering", "deleted_at": "2026-05-01T00:00:00Z"},
+        {"department": "Engineering", "termination_date": "2020-01-01"},
+        {"department": "Sales", "status": "active"},
+    ]
+    backend = FakeEmployeeService({"test-tenant": employees})
+    monkeypatch.setattr("main.requests.get", backend.get)
+
+    response = await client.get("/analytics/department", headers={"X-Tenant-Id": "test-tenant"})
+    assert response.status_code == 200
+    assert {d["department"]: d["headcount"] for d in response.json()} == {
+        "Engineering": 1, "Sales": 1,
+    }
+    assert response.headers.get("X-Computed-At")
+
+
+@pytest.mark.asyncio
+async def test_headcount_keeps_future_termination_until_due(client, monkeypatch):
+    employees = [
+        {"department": "Engineering", "termination_date": "2999-01-01"},
+    ]
+    monkeypatch.setattr("main.requests.get", FakeEmployeeService({"test-tenant": employees}).get)
+    response = await client.get("/analytics/department", headers={"X-Tenant-Id": "test-tenant"})
+    assert response.json() == [{"department": "Engineering", "headcount": 1}]
+
+
+@pytest.mark.asyncio
+async def test_termination_event_invalidates_headcount_without_ttl(client, monkeypatch):
+    employees = {"row": [{"department": "Engineering", "status": "active"}]}
+    backend = FakeEmployeeService({"test-tenant": employees["row"]})
+    monkeypatch.setattr("main.requests.get", backend.get)
+
+    first = await client.get("/analytics/department", headers={"X-Tenant-Id": "test-tenant"})
+    assert first.json() == [{"department": "Engineering", "headcount": 1}]
+    assert len(backend.calls) == 1
+
+    # The last employee is terminated; the lifecycle event must drop the cache.
+    assert main.handle_employee_lifecycle_event({
+        "event": "employee.terminated", "tenant_id": "test-tenant", "email": "a@example.com",
+    }) is True
+    backend.employees_by_tenant["test-tenant"] = []
+
+    second = await client.get("/analytics/department", headers={"X-Tenant-Id": "test-tenant"})
+    assert second.json() == []
+    assert len(backend.calls) == 2, "headcount should be recomputed, not served from TTL"
+
+
+def test_lifecycle_events_cover_create_update_terminate_delete():
+    for name in ("employee.created", "employee.updated", "employee.terminated", "employee.deleted"):
+        assert main.handle_employee_lifecycle_event({"event": name, "tenant_id": "t"}) is True
+    assert main.handle_employee_lifecycle_event({"event": "payroll.processed", "tenant_id": "t"}) is False
+    assert main.handle_employee_lifecycle_event({"event": "employee.created"}) is False
