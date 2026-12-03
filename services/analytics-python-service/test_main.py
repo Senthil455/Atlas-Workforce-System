@@ -540,7 +540,7 @@ def test_payroll_cache_invalidation_during_inflight_fill(monkeypatch):
 
     results = {}
     reader = threading.Thread(
-        target=lambda: results.setdefault("first", main.get_payroll_analytics(x_tenant_id="tenant-race"))
+        target=lambda: results.setdefault("first", main.get_payroll_analytics(main.Response(), x_tenant_id="tenant-race"))
     )
     reader.start()
     assert queried.wait(5), "the read never reached the query"
@@ -549,12 +549,12 @@ def test_payroll_cache_invalidation_during_inflight_fill(monkeypatch):
     reader.join(5)
     assert not reader.is_alive()
 
-    second = main.get_payroll_analytics(x_tenant_id="tenant-race")
+    second = main.get_payroll_analytics(main.Response(), x_tenant_id="tenant-race")
     assert second[0]["total_base"] == 2.0, "the stale in-flight result was restored into the cache"
     assert second != results["first"]
 
     # The fresh entry is cached, and the next read is a hit.
-    third = main.get_payroll_analytics(x_tenant_id="tenant-race")
+    third = main.get_payroll_analytics(main.Response(), x_tenant_id="tenant-race")
     assert third == second
     assert calls["count"] == 2
 
@@ -573,8 +573,8 @@ def test_payroll_cache_reports_hits_and_misses(monkeypatch):
         "atlas_analytics_cache_events_total", {"cache": "payroll", "result": "miss"}
     ) or 0
 
-    main.get_payroll_analytics(x_tenant_id="tenant-metrics")
-    main.get_payroll_analytics(x_tenant_id="tenant-metrics")
+    main.get_payroll_analytics(main.Response(), x_tenant_id="tenant-metrics")
+    main.get_payroll_analytics(main.Response(), x_tenant_id="tenant-metrics")
 
     after_hit = REGISTRY.get_sample_value(
         "atlas_analytics_cache_events_total", {"cache": "payroll", "result": "hit"}
@@ -645,3 +645,90 @@ def test_lifecycle_events_cover_create_update_terminate_delete():
         assert main.handle_employee_lifecycle_event({"event": name, "tenant_id": "t"}) is True
     assert main.handle_employee_lifecycle_event({"event": "payroll.processed", "tenant_id": "t"}) is False
     assert main.handle_employee_lifecycle_event({"event": "employee.created"}) is False
+
+
+# ------------------------------------------------
+# Payroll trend date ranges
+# ------------------------------------------------
+def _capture_payroll_query(monkeypatch, rows=None):
+    captured = {}
+
+    def fake_read_sql(query, engine):
+        captured["params"] = {name: param.value for name, param in query._bindparams.items()}
+        return main.pd.DataFrame(rows or [])
+
+    monkeypatch.setattr(main, "engine", object())
+    monkeypatch.setattr(main.pd, "read_sql_query", fake_read_sql)
+    return captured
+
+
+def _shift_period(period, months):
+    index = main._period_index(period) + months
+    return main._index_to_period(index)
+
+
+@pytest.mark.asyncio
+async def test_payroll_defaults_to_last_twelve_months(client, monkeypatch):
+    captured = _capture_payroll_query(monkeypatch)
+    response = await client.get("/analytics/payroll", headers={"X-Tenant-Id": "test-tenant"})
+    assert response.status_code == 200
+
+    now = main.datetime.now(main.timezone.utc)
+    expected_end = f"{now.year:04d}-{now.month:02d}"
+    expected_start = _shift_period(expected_end, -11)
+    assert response.headers["X-Start-Period"] == expected_start
+    assert response.headers["X-End-Period"] == expected_end
+    assert captured["params"]["start_period"] == expected_start
+    assert captured["params"]["end_period"] == expected_end
+
+
+@pytest.mark.asyncio
+async def test_payroll_explicit_range_and_unchanged_fields(client, monkeypatch):
+    row = {"period": "2026-01", "total_base": 100.0, "total_tax": 10.0, "total_net": 90.0}
+    captured = _capture_payroll_query(monkeypatch, [row])
+    response = await client.get(
+        "/analytics/payroll?start_period=2025-06&end_period=2026-05",
+        headers={"X-Tenant-Id": "test-tenant"},
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Start-Period"] == "2025-06"
+    assert response.headers["X-End-Period"] == "2026-05"
+    assert captured["params"]["start_period"] == "2025-06"
+    assert captured["params"]["end_period"] == "2026-05"
+    assert response.json() == [row]
+
+
+@pytest.mark.asyncio
+async def test_payroll_rejects_invalid_period_format(client, monkeypatch):
+    _capture_payroll_query(monkeypatch)
+    for query in ("start_period=2026-13", "end_period=2026", "start_period=not-a-period"):
+        response = await client.get(f"/analytics/payroll?{query}", headers={"X-Tenant-Id": "test-tenant"})
+        assert response.status_code == 400, query
+
+
+@pytest.mark.asyncio
+async def test_payroll_rejects_reversed_and_oversized_ranges(client, monkeypatch):
+    _capture_payroll_query(monkeypatch)
+    reversed_range = await client.get(
+        "/analytics/payroll?start_period=2026-05&end_period=2026-01",
+        headers={"X-Tenant-Id": "test-tenant"},
+    )
+    assert reversed_range.status_code == 400
+
+    oversized = await client.get(
+        "/analytics/payroll?start_period=2024-01&end_period=2026-05",
+        headers={"X-Tenant-Id": "test-tenant"},
+    )
+    assert oversized.status_code == 400
+    assert "24" in oversized.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_payroll_accepts_the_full_twenty_four_month_window(client, monkeypatch):
+    _capture_payroll_query(monkeypatch)
+    response = await client.get(
+        "/analytics/payroll?start_period=2024-06&end_period=2026-05",
+        headers={"X-Tenant-Id": "test-tenant"},
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Start-Period"] == "2024-06"
