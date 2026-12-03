@@ -1,6 +1,7 @@
 import uuid
 import re
 from datetime import datetime, timezone
+from html import escape as html_escape
 from decimal import Decimal
 from typing import List, Optional
 from sqlalchemy import or_, func
@@ -950,6 +951,36 @@ def delete_offer_template(db: Session, template_id: str, tenant_id: str) -> bool
     return True
 
 
+OFFER_PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
+
+
+def render_offer_template(subject: str, body: str, variables: dict):
+    """Substitute offer variables into a template.
+
+    Only the template itself is trusted HTML. Every substituted value is
+    candidate- or job-derived (names, notes, addresses) and is escaped before
+    it reaches the body, so injected markup cannot be rendered into a letter
+    HR signs and stores. The subject is a plain-text header and is not
+    HTML-escaped. Unknown placeholders are left untouched and a value that
+    happens to contain `{{...}}` is never re-expanded.
+    """
+    def escaped_value(match):
+        key = match.group(1)
+        if key not in variables:
+            return match.group(0)
+        return html_escape(str(variables[key]), quote=True)
+
+    def raw_value(match):
+        key = match.group(1)
+        if key not in variables:
+            return match.group(0)
+        return str(variables[key])
+
+    rendered_body = OFFER_PLACEHOLDER.sub(escaped_value, body or "")
+    rendered_subject = OFFER_PLACEHOLDER.sub(raw_value, subject or "")
+    return rendered_subject, rendered_body
+
+
 def generate_offer_letter(
     db: Session, tenant_id: str, offer_id: str, template_id: str, extra_vars: Optional[dict] = None
 ) -> Optional[dict]:
@@ -981,13 +1012,11 @@ def generate_offer_letter(
     if extra_vars:
         variables.update(extra_vars)
 
-    subject = template.subject or "Offer Letter"
-    body = template.body_template or ""
-    for key, val in variables.items():
-        placeholder = "{{" + key + "}}"
-        subject = subject.replace(placeholder, str(val))
-        body = body.replace(placeholder, str(val))
-
+    subject, body = render_offer_template(
+        template.subject or "Offer Letter",
+        template.body_template or "",
+        variables,
+    )
     return {"subject": subject, "body": body}
 
 
