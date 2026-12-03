@@ -1,6 +1,8 @@
+import io
 import logging
 import os
 import uuid
+import zipfile
 from typing import Tuple, Optional
 
 logger = logging.getLogger(__name__)
@@ -10,15 +12,40 @@ ALLOWED_MIME_TYPES = {
     'application/pdf',
     'application/msword',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'text/plain',
     'application/rtf',
     'text/rtf',
 }
+# Content kinds the inspection step can recognise. API endpoints pass the
+# subset they accept so a valid spreadsheet cannot be uploaded as a resume.
+DOCUMENT_KINDS = {'pdf', 'doc', 'docx', 'xlsx', 'text', 'rtf'}
+RESUME_KINDS = {'pdf', 'doc', 'docx', 'text'}
 MAX_FILE_SIZE = 10 * 1024 * 1024
 EXECUTABLE_MAGIC_PREFIXES = [
     b'MZ', b'\x7fELF', b'#!', b'\xca\xfe\xba\xbe', b'\xcf\xfa\xed\xfe',
 ]
+# HTML named as .txt is still an HTML payload; reject it rather than trusting
+# the extension.
+HTML_PREFIXES = (b'<!doctype html', b'<html', b'<head', b'<body', b'<script')
+PDF_JAVASCRIPT_SCAN_BYTES = 64 * 1024
 UPLOAD_DIR = os.environ.get('FILE_UPLOAD_DIR', '/data/uploads')
+
+KIND_TO_MIME = {
+    'pdf': 'application/pdf',
+    'doc': 'application/msword',
+    'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'text': 'text/plain',
+    'rtf': 'application/rtf',
+}
+EXTENSION_TO_KIND = {
+    '.pdf': 'pdf',
+    '.doc': 'doc',
+    '.docx': 'docx',
+    '.txt': 'text',
+    '.rtf': 'rtf',
+}
 
 
 def validate_file_extension(filename: str) -> bool:
@@ -26,23 +53,57 @@ def validate_file_extension(filename: str) -> bool:
     return ext.lower() in ALLOWED_EXTENSIONS
 
 
-def validate_mime_type(file_bytes: bytes) -> bool:
-    mime_map = {
-        b'%PDF': 'application/pdf',
-        b'\xd0\xcf\x11\xe0': 'application/msword',
-        b'PK\x03\x04': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    }
-    for magic_bytes, mime in mime_map.items():
-        if file_bytes.startswith(magic_bytes):
-            return mime in ALLOWED_MIME_TYPES
+def _office_kind(file_bytes: bytes) -> Optional[str]:
+    """Return docx/xlsx for a ZIP with the expected Office layout.
+
+    A ZIP that does not contain [Content_Types].xml plus a word/ or xl/ part is
+    not an Office document, and is treated as an unknown binary.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
+            names = archive.namelist()
+    except (zipfile.BadZipFile, ValueError, OSError):
+        return None
+    if "[Content_Types].xml" not in names:
+        return None
+    if any(name.startswith("word/") for name in names):
+        return "docx"
+    if any(name.startswith("xl/") for name in names):
+        return "xlsx"
+    return None
+
+
+def detect_content_kind(file_bytes: bytes) -> Optional[str]:
+    """Detect the actual document kind from the bytes, never the filename."""
+    if not file_bytes:
+        return None
+    head = file_bytes[:8192]
+    if head.startswith(b'%PDF-'):
+        return 'pdf'
+    if head.startswith(b'\xd0\xcf\x11\xe0'):
+        return 'doc'
+    if head.startswith(b'PK\x03\x04'):
+        return _office_kind(file_bytes)
+    if head.lstrip().startswith(b'{\\rtf'):
+        return 'rtf'
+    for prefix in EXECUTABLE_MAGIC_PREFIXES:
+        if head.startswith(prefix):
+            return None
+    lower_head = head.lstrip().lower()
+    if lower_head.startswith(HTML_PREFIXES) or b'<script' in lower_head:
+        return None
     try:
         text = file_bytes.decode('utf-8', errors='strict')
-        if text.strip() and (text.isprintable() or '\n' in text or '\r' in text):
-            return 'text/plain' in ALLOWED_MIME_TYPES
-    except (UnicodeError, ValueError) as e:
-        logger.warning("file.mime_text_check_failed", extra={"error": str(e)})
-        return False
-    return False
+    except (UnicodeError, ValueError):
+        return None
+    if text.strip() and (text.isprintable() or '\n' in text or '\r' in text):
+        return 'text'
+    return None
+
+
+def validate_mime_type(file_bytes: bytes) -> bool:
+    kind = detect_content_kind(file_bytes)
+    return bool(kind) and KIND_TO_MIME.get(kind) in ALLOWED_MIME_TYPES
 
 
 def validate_file_size(file_bytes: bytes) -> bool:
@@ -50,21 +111,46 @@ def validate_file_size(file_bytes: bytes) -> bool:
 
 
 def scan_for_executable_content(file_bytes: bytes) -> bool:
+    head = file_bytes[:8192].lstrip()
     for prefix in EXECUTABLE_MAGIC_PREFIXES:
-        if prefix in file_bytes:
+        if head.startswith(prefix):
             return False
     return True
 
 
-def validate_file(filename: str, file_bytes: bytes) -> Tuple[bool, Optional[str]]:
+def pdf_has_embedded_javascript(file_bytes: bytes) -> bool:
+    head = file_bytes[:PDF_JAVASCRIPT_SCAN_BYTES]
+    return b'/JavaScript' in head or b'/JS' in head
+
+
+def validate_file(
+    filename: str,
+    file_bytes: bytes,
+    allowed_kinds: Optional[set] = None,
+) -> Tuple[bool, Optional[str]]:
     if not validate_file_extension(filename):
         return False, f"File extension not allowed. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
-    if not validate_mime_type(file_bytes):
-        return False, "File MIME type not allowed"
     if not validate_file_size(file_bytes):
         return False, f"File exceeds maximum size of {MAX_FILE_SIZE // (1024*1024)}MB"
     if not scan_for_executable_content(file_bytes):
         return False, "File contains executable content patterns"
+
+    kind = detect_content_kind(file_bytes)
+    if not kind:
+        return False, "File content does not match an allowed document type"
+
+    permitted = allowed_kinds or DOCUMENT_KINDS
+    if kind not in permitted:
+        return False, f"File type {kind} is not allowed for this upload"
+
+    _, ext = os.path.splitext(filename)
+    expected = EXTENSION_TO_KIND.get(ext.lower())
+    if expected != kind:
+        return False, f"File content is {kind} but the extension is {ext.lower()}"
+
+    if kind == 'pdf' and pdf_has_embedded_javascript(file_bytes):
+        return False, "PDF contains embedded JavaScript"
+
     return True, None
 
 
