@@ -214,8 +214,8 @@ Atlas is a full‑stack HRMS platform built with **4 backend runtimes** (Node.js
 - `POST /api/payroll/run` — Process payroll (admin only)
 
 ### Analytics Service (`:8003`)
-- `GET /analytics/department` — Headcount breakdown
-- `GET /analytics/payroll` — Payroll trends
+- `GET /analytics/department` — Headcount breakdown (excludes terminated and soft-deleted employees; `X-Computed-At` carries the computation time)
+- `GET /analytics/payroll` — Payroll trends; accepts `start_period`/`end_period` in `YYYY-MM` (default: last 12 months, max 24) and returns the effective window in `X-Start-Period`/`X-End-Period`
 - `GET /analytics/performance` — Performance prediction
 - `POST /analytics/ai-insights` — AI‑powered strategic insights
 

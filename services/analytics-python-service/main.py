@@ -16,7 +16,8 @@ import re
 import contextlib
 import functools
 from datetime import datetime, timezone
-from fastapi import FastAPI, HTTPException, Header, Request, Response
+from typing import Optional
+from fastapi import FastAPI, HTTPException, Header, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
@@ -56,6 +57,20 @@ department_cache = {}
 department_cache_timestamp = {}
 DEPARTMENT_CACHE_TTL = 300
 department_cache_lock = threading.Lock()
+
+PERIOD_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+MAX_PAYROLL_RANGE_MONTHS = 24
+
+
+def _period_index(period):
+    year, month = period.split("-")
+    return int(year) * 12 + (int(month) - 1)
+
+
+def _index_to_period(index):
+    year, month = divmod(index, 12)
+    return f"{year:04d}-{month + 1:02d}"
+
 
 CACHE_EVENTS_TOTAL = Counter(
     "atlas_analytics_cache_events_total",
@@ -787,17 +802,66 @@ def get_department_analytics(
         raise HTTPException(status_code=500, detail="Failed to retrieve department analytics")
 
 
+def resolve_payroll_range(start_period=None, end_period=None):
+    """Validate and normalize the payroll trend window.
+
+    Periods are YYYY-MM. With neither bound supplied the window is the last
+    twelve months including the current one; a single bound anchors the other
+    end of that twelve-month window. Ranges longer than 24 months are rejected
+    so a tenant with years of history cannot force an unbounded scan.
+    """
+    start_period = start_period if isinstance(start_period, str) else None
+    end_period = end_period if isinstance(end_period, str) else None
+    for label, value in (("start_period", start_period), ("end_period", end_period)):
+        if value is not None and not PERIOD_PATTERN.match(value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} must be in YYYY-MM form",
+            )
+
+    now = datetime.now(timezone.utc)
+    current_index = now.year * 12 + (now.month - 1)
+    if end_period is None:
+        end_index = current_index if start_period is None else _period_index(start_period) + 11
+    else:
+        end_index = _period_index(end_period)
+    if start_period is None:
+        start_index = end_index - 11
+    else:
+        start_index = _period_index(start_period)
+
+    if start_index > end_index:
+        raise HTTPException(status_code=400, detail="start_period must not be after end_period")
+    if end_index - start_index + 1 > MAX_PAYROLL_RANGE_MONTHS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"payroll range cannot exceed {MAX_PAYROLL_RANGE_MONTHS} months",
+        )
+    return _index_to_period(start_index), _index_to_period(end_index)
+
+
 @app.get("/analytics/payroll", tags=["analytics"], summary="Payroll trends")
 @heavy_endpoint("analytics.payroll")
-def get_payroll_analytics(x_tenant_id: str = Header("default", alias="X-Tenant-Id")):
-    """Returns aggregated payroll data grouped by period."""
+def get_payroll_analytics(
+    response: Response,
+    start_period: Optional[str] = Query(None, description="First period, YYYY-MM"),
+    end_period: Optional[str] = Query(None, description="Last period, YYYY-MM"),
+    x_tenant_id: str = Header("default", alias="X-Tenant-Id"),
+):
+    """Returns aggregated payroll data grouped by period, bounded by the window."""
     if not engine:
         raise HTTPException(status_code=500, detail="Database connection failed")
+
+    start_period, end_period = resolve_payroll_range(start_period, end_period)
+    # The effective window travels in headers so the bare-list body (and its
+    # row fields) stay unchanged for existing consumers.
+    response.headers["X-Start-Period"] = start_period
+    response.headers["X-End-Period"] = end_period
 
     now = time.time()
     with payroll_cache_lock:
         generation = payroll_cache_generation.get(x_tenant_id, 0)
-        cache_key = f"payroll_{x_tenant_id}_g{generation}"
+        cache_key = f"payroll_{x_tenant_id}_g{generation}_{start_period}_{end_period}"
         if cache_key in payroll_cache and (now - payroll_cache_timestamp.get(cache_key, 0)) < PAYROLL_CACHE_TTL:
             CACHE_EVENTS_TOTAL.labels(cache="payroll", result="hit").inc()
             return payroll_cache[cache_key]
@@ -808,10 +872,19 @@ def get_payroll_analytics(x_tenant_id: str = Header("default", alias="X-Tenant-I
         SELECT period, sum(base_salary) as total_base, sum(tax) as total_tax, sum(net_salary) as total_net
         FROM payroll_records
         WHERE tenant_id = :tenant_id
+          AND period >= :start_period
+          AND period <= :end_period
         GROUP BY period
         ORDER BY period ASC
         """
-        df = pd.read_sql_query(text(query).bindparams(tenant_id=x_tenant_id), engine)
+        df = pd.read_sql_query(
+            text(query).bindparams(
+                tenant_id=x_tenant_id,
+                start_period=start_period,
+                end_period=end_period,
+            ),
+            engine,
+        )
         result = df.to_dict(orient="records")
         with payroll_cache_lock:
             # Only fill the key this read snapshotted. If an invalidation
