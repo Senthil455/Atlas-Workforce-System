@@ -30,7 +30,7 @@ from models import (
     CandidateDocument as CandidateDocumentModel,
     InterviewSlot as InterviewSlotModel,
 )
-from file_security import validate_file, get_secure_path
+from file_security import RESUME_KINDS, validate_file, get_secure_path
 import crud
 import schemas
 
@@ -360,7 +360,7 @@ def upload_document(
         raise HTTPException(status_code=400, detail="Too many documents for this application")
 
     contents = file.file.read()
-    ok, err = validate_file(file.filename or "", contents)
+    ok, err = validate_file(file.filename or "", contents, RESUME_KINDS)
     if not ok:
         raise HTTPException(status_code=400, detail=err)
 
