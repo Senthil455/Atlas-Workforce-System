@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import (
-    Column, String, Text, DateTime, Numeric, ForeignKey, Integer, UniqueConstraint, Index, Date, Boolean
+    Column, String, Text, DateTime, Numeric, ForeignKey, Integer, UniqueConstraint, Index, Date, Boolean,
+    DDL, event,
 )
 from sqlalchemy.dialects.postgresql import UUID, ARRAY
 from sqlalchemy.orm import declarative_base, relationship
@@ -118,6 +119,36 @@ class Interview(Base):
     __table_args__ = (
         UniqueConstraint("interviewer_id", "scheduled_at", name="uq_interviewer_slot"),
     )
+
+
+# Application-level overlap checks can race: two schedulers both read "free"
+# and both insert. PostgreSQL's exclusion constraint makes overlapping windows
+# for one interviewer impossible to commit, independent of the application.
+# It is applied on create for Postgres only; the migration equivalent is
+# `ALTER TABLE interviews ADD CONSTRAINT interviews_no_overlap EXCLUDE USING
+# gist (interviewer_id WITH =, (tstzrange(scheduled_at, scheduled_at +
+# make_interval(mins => COALESCE(duration_minutes, 30)))) WITH &&) WHERE
+# (status IN ('SCHEDULED', 'COMPLETED'));` and is reversed with
+# `ALTER TABLE interviews DROP CONSTRAINT interviews_no_overlap;`.
+# The DO block tolerates a database where btree_gist cannot be installed so
+# service startup is not blocked by a permission error.
+INTERVIEWS_NO_OVERLAP_DDL = DDL("""
+DO $$
+BEGIN
+  CREATE EXTENSION IF NOT EXISTS btree_gist;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'interviews_no_overlap') THEN
+    ALTER TABLE interviews ADD CONSTRAINT interviews_no_overlap EXCLUDE USING gist (
+      interviewer_id WITH =,
+      (tstzrange(scheduled_at, scheduled_at + make_interval(mins => COALESCE(duration_minutes, 30)))) WITH &&
+    ) WHERE (status IN ('SCHEDULED', 'COMPLETED'));
+  END IF;
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE 'interviews_no_overlap not created: %', SQLERRM;
+END $$;
+""")
+
+event.listen(Interview.__table__, "after_create",
+             INTERVIEWS_NO_OVERLAP_DDL.execute_if(dialect="postgresql"))
 
 
 class Offer(Base):

@@ -1,10 +1,12 @@
 import uuid
 import re
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 from html import escape as html_escape
 from decimal import Decimal
 from typing import List, Optional
-from sqlalchemy import or_, func
+from sqlalchemy import or_, func, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from models import (
@@ -415,17 +417,83 @@ def get_application_timeline(db: Session, application_id: str, tenant_id: str) -
 
 
 # --- Interview ---
-def check_interview_overlap(db: Session, interviewer_id: str, scheduled_at: datetime, duration_minutes: Optional[int] = None, exclude_id: Optional[str] = None) -> bool:
-    if not interviewer_id:
-        return False
+DEFAULT_INTERVIEW_MINUTES = 30
+ACTIVE_INTERVIEW_STATUSES = ["SCHEDULED", "COMPLETED"]
+
+
+class InterviewConflictError(Exception):
+    """Raised when an interviewer is already booked for the requested window."""
+
+    def __init__(self, conflict: Optional[dict] = None):
+        super().__init__("interviewer already booked")
+        self.conflict = conflict
+
+
+_INTERVIEW_LOCKS: dict = {}
+_INTERVIEW_LOCKS_GUARD = threading.Lock()
+
+
+def _interview_lock(key: str) -> threading.Lock:
+    """Process-local lock per interviewer.
+
+    PostgreSQL scheduling takes a transaction-scoped advisory lock so the
+    guarantee holds across replicas; this lock serialises the same work (and
+    the tests) for every other dialector. The exclusion constraint on the
+    interviews table is the final backstop.
+    """
+    with _INTERVIEW_LOCKS_GUARD:
+        return _INTERVIEW_LOCKS.setdefault(key, threading.Lock())
+
+
+def intervals_overlap(start_a: datetime, duration_a: Optional[int],
+                      start_b: datetime, duration_b: Optional[int]) -> bool:
+    """Half-open interval overlap: 09:00-10:00 and 10:00-11:00 do not clash."""
+    end_a = start_a + timedelta(minutes=duration_a or DEFAULT_INTERVIEW_MINUTES)
+    end_b = start_b + timedelta(minutes=duration_b or DEFAULT_INTERVIEW_MINUTES)
+    return start_a < end_b and start_b < end_a
+
+
+def find_interview_conflict(
+    db: Session,
+    interviewer_id: str,
+    scheduled_at: datetime,
+    duration_minutes: Optional[int] = None,
+    exclude_id: Optional[str] = None,
+) -> Optional[dict]:
+    """Return the interview that overlaps this window, if any.
+
+    Candidate rows are bounded to the day before the requested start and
+    compared in Python, so the duration arithmetic behaves the same on every
+    database dialector.
+    """
+    if not interviewer_id or not scheduled_at:
+        return None
+    duration = duration_minutes or DEFAULT_INTERVIEW_MINUTES
+    window_start = scheduled_at - timedelta(hours=24)
     query = db.query(Interview).filter(
         Interview.interviewer_id == interviewer_id,
-        Interview.scheduled_at == scheduled_at,
-        Interview.status.in_(["SCHEDULED", "COMPLETED"]),
+        Interview.status.in_(ACTIVE_INTERVIEW_STATUSES),
+        Interview.scheduled_at >= window_start,
+        Interview.scheduled_at < scheduled_at + timedelta(minutes=duration),
     )
     if exclude_id:
         query = query.filter(Interview.id != exclude_id)
-    return query.first() is not None
+    for existing in query.all():
+        if intervals_overlap(
+            existing.scheduled_at, existing.duration_minutes,
+            scheduled_at, duration,
+        ):
+            return {
+                "id": str(existing.id),
+                "interviewer_id": existing.interviewer_id,
+                "scheduled_at": existing.scheduled_at.isoformat() if existing.scheduled_at else None,
+                "duration_minutes": existing.duration_minutes or DEFAULT_INTERVIEW_MINUTES,
+            }
+    return None
+
+
+def check_interview_overlap(db: Session, interviewer_id: str, scheduled_at: datetime, duration_minutes: Optional[int] = None, exclude_id: Optional[str] = None) -> bool:
+    return find_interview_conflict(db, interviewer_id, scheduled_at, duration_minutes, exclude_id) is not None
 
 
 def list_interviews(
@@ -454,11 +522,35 @@ def create_interview(db: Session, tenant_id: str, data: schemas.InterviewCreate)
     app = db.query(Application).filter(Application.id == data.application_id).first()
     if not app:
         return None
-    interview = Interview(tenant_id=tenant_id, **data.model_dump())
-    db.add(interview)
-    db.commit()
-    db.refresh(interview)
-    return serialize_uuid(interview)
+
+    lock_key = f"{tenant_id}:{data.interviewer_id or ''}"
+    with _interview_lock(lock_key):
+        dialect = db.get_bind().dialect.name if hasattr(db, "get_bind") else ""
+        if data.interviewer_id and dialect == "postgresql":
+            # Transaction-scoped: serialises schedulers on different replicas.
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": lock_key},
+            )
+        conflict = find_interview_conflict(
+            db, data.interviewer_id, data.scheduled_at, data.duration_minutes
+        )
+        if conflict:
+            db.rollback()
+            raise InterviewConflictError(conflict)
+
+        interview = Interview(tenant_id=tenant_id, **data.model_dump())
+        db.add(interview)
+        try:
+            db.commit()
+        except IntegrityError:
+            # The exclusion constraint (or the interviewer/slot unique index)
+            # caught what an application-level check cannot: a concurrent
+            # insert that committed after our overlap query.
+            db.rollback()
+            raise InterviewConflictError(None)
+        db.refresh(interview)
+        return serialize_uuid(interview)
 
 
 def update_interview(db: Session, interview_id: str, tenant_id: str, data: schemas.InterviewUpdate) -> Optional[dict]:
@@ -471,12 +563,29 @@ def update_interview(db: Session, interview_id: str, tenant_id: str, data: schem
     new_interviewer = update_data.get("interviewer_id", interview.interviewer_id)
     new_scheduled_at = update_data.get("scheduled_at", interview.scheduled_at)
     new_duration = update_data.get("duration_minutes", interview.duration_minutes)
-    if new_interviewer and check_interview_overlap(db, new_interviewer, new_scheduled_at, new_duration, exclude_id=interview_id):
-        return None
-    for key, value in update_data.items():
-        setattr(interview, key, value)
-    interview.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    lock_key = f"{tenant_id}:{new_interviewer or ''}"
+    with _interview_lock(lock_key):
+        if new_interviewer:
+            dialect = db.get_bind().dialect.name if hasattr(db, "get_bind") else ""
+            if dialect == "postgresql":
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                    {"lock_key": lock_key},
+                )
+            conflict = find_interview_conflict(
+                db, new_interviewer, new_scheduled_at, new_duration, exclude_id=interview_id
+            )
+            if conflict:
+                db.rollback()
+                raise InterviewConflictError(conflict)
+        for key, value in update_data.items():
+            setattr(interview, key, value)
+        interview.updated_at = datetime.now(timezone.utc)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise InterviewConflictError(None)
     db.refresh(interview)
     return serialize_uuid(interview)
 
