@@ -1148,9 +1148,23 @@ async def get_report_run_endpoint(
 async def verify_chain_integrity(
     request: Request,
     tenant_id: Optional[str] = Query(None),
+    from_id: Optional[int] = Query(None, ge=0, description="Resume after this chain sequence"),
+    to_id: Optional[int] = Query(None, ge=0, description="Stop at this chain sequence"),
+    limit: Optional[int] = Query(None, ge=1, le=10000, description="Maximum entries to scan"),
+    use_checkpoint: bool = Query(False, description="Resume from and advance the tenant checkpoint"),
     verified_tenant: str = Depends(get_tenant),
     _: bool = Depends(require_audit_writer),
     db: Session = Depends(get_db),
 ):
     effective_tenant = resolve_tenant(tenant_id, verified_tenant)
-    return verify_audit_chain(db, effective_tenant)
+    try:
+        return verify_audit_chain(
+            db,
+            effective_tenant,
+            from_id=from_id,
+            to_id=to_id,
+            limit=limit,
+            use_checkpoint=use_checkpoint,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
