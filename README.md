@@ -239,7 +239,7 @@ Atlas is a full‑stack HRMS platform built with **4 backend runtimes** (Node.js
 ### Audit & Compliance (`:8011`)
 - `GET /api/v1/audit/logs` — List audit logs (paginated, filterable)
 - `POST /api/v1/audit/log` — Create audit entry (internal)
-- `GET /api/v1/audit/verify-chain` — Verify audit hash chain integrity
+- `GET /api/v1/audit/verify-chain` — Verify audit hash chain integrity in bounded batches (`from_id`, `to_id`, `limit` up to 10000, `use_checkpoint=true` to resume from and advance the per-tenant `audit_chain_checkpoints` row). The response reports the verified range, scanned count, `has_more`, and `first_broken_link`; the head anchor is checked only when the walk reaches the chain head.
 - `GET /api/v1/compliance/policies` — List compliance policies
 - `POST /api/v1/compliance/policies` — Create policy
 - `GET /api/v1/compliance/violations` — List violations

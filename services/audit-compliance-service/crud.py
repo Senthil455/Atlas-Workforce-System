@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from models import (
     AuditChainAnchor,
+    AuditChainCheckpoint,
     AuditLog,
     CompliancePolicy,
     ComplianceViolation,
@@ -1050,40 +1051,100 @@ def data_portability(
 
 # ── Chain Integrity ─────────────────────────────────────────────────────────
 
+MAX_VERIFY_LIMIT = 10000
+
+
 def verify_audit_chain(
-    db: Session, tenant_id: str, batch_size: int = _VERIFY_BATCH_SIZE
+    db: Session,
+    tenant_id: str,
+    batch_size: int = _VERIFY_BATCH_SIZE,
+    from_id: Optional[int] = None,
+    to_id: Optional[int] = None,
+    limit: Optional[int] = None,
+    use_checkpoint: bool = False,
 ) -> dict:
-    """Walk the tenant chain in sequence order and check it against the anchor.
+    """Walk the tenant chain in bounded, resumable batches.
 
     Ordering is (sequence, created_at, id) so tied timestamps and batched
-    reads always see the same order. The stored head anchor catches entries
-    removed from the newest end, which a walk over the surviving rows alone
-    cannot see.
+    reads always see the same order. ``limit`` caps how many entries this
+    call scans; ``from_id``/``to_id`` bound the sequence range. With
+    ``use_checkpoint`` the walk resumes after the tenant's stored checkpoint
+    and advances it only when the scanned prefix was intact. The stored head
+    anchor (which catches entries removed from the newest end) is compared
+    only when the walk actually reaches the head of the chain.
     """
     tenant_id = _require_tenant(tenant_id)
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        limit = min(limit, MAX_VERIFY_LIMIT)
+
+    checkpoint = None
+    resumed_from: Optional[int] = None
+    if use_checkpoint and from_id is None:
+        checkpoint = (
+            db.query(AuditChainCheckpoint)
+            .filter(AuditChainCheckpoint.tenant_id == tenant_id)
+            .first()
+        )
+        if checkpoint is not None and checkpoint.last_verified_id:
+            resumed_from = checkpoint.last_verified_id
+            from_id = resumed_from
 
     issues: list[dict] = []
     index = 0
     total_entries = 0
+    batches = 0
+    first_sequence: Optional[int] = None
     expected_prev_hash = ""
-    last_hash = ""
-    last_sequence = 0
-    offset = 0
-    while True:
-        batch = (
+    if resumed_from is not None and checkpoint is not None:
+        expected_prev_hash = checkpoint.last_hash or ""
+    elif from_id is not None:
+        predecessor = (
             db.query(AuditLog)
-            .filter(AuditLog.tenant_id == tenant_id)
+            .filter(
+                AuditLog.tenant_id == tenant_id,
+                AuditLog.sequence.isnot(None),
+                AuditLog.sequence <= from_id,
+            )
+            .order_by(AuditLog.sequence.desc())
+            .first()
+        )
+        if predecessor is not None:
+            expected_prev_hash = predecessor.hash or ""
+
+    last_hash = expected_prev_hash
+    last_sequence = from_id if resumed_from is not None else (from_id or 0)
+    cursor = from_id
+
+    while True:
+        take = batch_size
+        if limit is not None:
+            remaining = limit - total_entries
+            if remaining <= 0:
+                break
+            take = min(batch_size, remaining)
+        query = db.query(AuditLog).filter(
+            AuditLog.tenant_id == tenant_id,
+            AuditLog.sequence.isnot(None),
+        )
+        if cursor is not None:
+            query = query.filter(AuditLog.sequence > cursor)
+        if to_id is not None:
+            query = query.filter(AuditLog.sequence <= to_id)
+        batch = (
+            query
             .order_by(
                 AuditLog.sequence.asc(),
                 AuditLog.created_at.asc(),
                 AuditLog.id.asc(),
             )
-            .offset(offset)
-            .limit(batch_size)
+            .limit(take)
             .all()
         )
         if not batch:
             break
+        batches += 1
         for entry in batch:
             if (entry.previous_hash or "") != expected_prev_hash:
                 issues.append({
@@ -1111,22 +1172,57 @@ def verify_audit_chain(
                     "expected": expected_hash,
                     "found": entry.hash,
                 })
+            if first_sequence is None:
+                first_sequence = entry.sequence
             expected_prev_hash = entry.hash
             last_hash = entry.hash
             last_sequence = entry.sequence or last_sequence
             index += 1
         total_entries += len(batch)
-        if len(batch) < batch_size:
+        cursor = batch[-1].sequence
+        if len(batch) < take:
             break
-        offset += len(batch)
 
+    has_more = False
+    if cursor is not None:
+        remaining_query = db.query(func.count(AuditLog.id)).filter(
+            AuditLog.tenant_id == tenant_id,
+            AuditLog.sequence.isnot(None),
+            AuditLog.sequence > cursor,
+        )
+        if to_id is not None:
+            remaining_query = remaining_query.filter(AuditLog.sequence <= to_id)
+        has_more = (remaining_query.scalar() or 0) > 0
+
+    checkpoint_result: dict = {"used": False, "present": checkpoint is not None}
+    if use_checkpoint and total_entries > 0 and not issues:
+        if checkpoint is None:
+            checkpoint = AuditChainCheckpoint(tenant_id=tenant_id)
+        checkpoint.last_verified_id = last_sequence
+        checkpoint.last_hash = last_hash or ""
+        checkpoint.verified_at = datetime.now(timezone.utc)
+        db.merge(checkpoint)
+        db.commit()
+        checkpoint_result = {
+            "used": True,
+            "present": True,
+            "last_verified_id": last_sequence,
+            "last_hash": last_hash,
+        }
+    elif checkpoint is not None:
+        checkpoint_result.update({
+            "last_verified_id": checkpoint.last_verified_id,
+            "last_hash": checkpoint.last_hash,
+        })
+
+    reached_head = to_id is None and limit is None and not has_more
     anchor = (
         db.query(AuditChainAnchor)
         .filter(AuditChainAnchor.tenant_id == tenant_id)
         .first()
     )
-    anchor_result: dict = {"present": False}
-    if anchor is not None:
+    anchor_result: dict = {"present": False, "checked": bool(reached_head)}
+    if anchor is not None and reached_head:
         signature_valid = _verify_anchor_signature(
             tenant_id,
             anchor.head_hash,
@@ -1173,11 +1269,19 @@ def verify_audit_chain(
         "total_entries": total_entries,
         "chain_intact": len(issues) == 0,
         "issues": issues,
+        "first_broken_link": issues[0] if issues else None,
+        "verified_range": {
+            "from_id": first_sequence,
+            "to_id": last_sequence if total_entries else None,
+        },
+        "scanned_batches": batches,
+        "has_more": has_more,
         "head": {
             "hash": last_hash,
             "sequence": last_sequence,
             "entry_count": total_entries,
         },
+        "checkpoint": checkpoint_result,
         "anchor": anchor_result,
     }
 

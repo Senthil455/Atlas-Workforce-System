@@ -76,6 +76,25 @@ class AuditChainAnchor(Base):
     )
 
 
+class AuditChainCheckpoint(Base):
+    """Last successfully verified audit-chain position per tenant.
+
+    Scheduled verification resumes after this sequence instead of rescanning
+    the whole chain; it only advances when every entry it scanned was intact.
+    """
+
+    __tablename__ = "audit_chain_checkpoints"
+
+    tenant_id = Column(String(50), primary_key=True)
+    last_verified_id = Column(Integer, nullable=False, default=0)
+    last_hash = Column(String(64), nullable=False, default="")
+    verified_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class CompliancePolicy(Base):
     __tablename__ = "compliance_policies"
 
