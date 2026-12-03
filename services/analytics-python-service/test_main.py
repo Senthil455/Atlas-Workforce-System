@@ -504,6 +504,83 @@ async def test_hiring_pipeline_surfaces_ats_outage(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_payroll_verify_rejects_garbage_period(client):
-    for bad in ("not-a-period", "2026-13", "2026", "2026/05"):
+    # A slash cannot reach this route at all (it is a separate path segment),
+    # so only single-segment malformed periods are exercisable here.
+    for bad in ("not-a-period", "2026-13", "2026"):
         resp = await client.get(f"/api/v1/payroll/verify/{bad}", headers={"X-Tenant-Id": "test-tenant"})
         assert resp.status_code == 400
+
+
+# ------------------------------------------------
+# Payroll cache invalidation race
+# ------------------------------------------------
+def test_payroll_cache_invalidation_during_inflight_fill(monkeypatch):
+    """An invalidation between the query and the cache fill must win."""
+    import threading
+
+    main.invalidate_payroll_cache("tenant-race")
+    queried = threading.Event()
+    resume = threading.Event()
+    calls = {"count": 0}
+
+    def fake_read_sql(query, engine):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            queried.set()
+            assert resume.wait(5), "test did not resume the in-flight read"
+            return main.pd.DataFrame([{
+                "period": "2026-01", "total_base": 1.0, "total_tax": 0.0, "total_net": 1.0,
+            }])
+        return main.pd.DataFrame([{
+            "period": "2026-01", "total_base": 2.0, "total_tax": 0.0, "total_net": 2.0,
+        }])
+
+    monkeypatch.setattr(main, "engine", object())
+    monkeypatch.setattr(main.pd, "read_sql_query", fake_read_sql)
+
+    results = {}
+    reader = threading.Thread(
+        target=lambda: results.setdefault("first", main.get_payroll_analytics(x_tenant_id="tenant-race"))
+    )
+    reader.start()
+    assert queried.wait(5), "the read never reached the query"
+    main.invalidate_payroll_cache("tenant-race")
+    resume.set()
+    reader.join(5)
+    assert not reader.is_alive()
+
+    second = main.get_payroll_analytics(x_tenant_id="tenant-race")
+    assert second[0]["total_base"] == 2.0, "the stale in-flight result was restored into the cache"
+    assert second != results["first"]
+
+    # The fresh entry is cached, and the next read is a hit.
+    third = main.get_payroll_analytics(x_tenant_id="tenant-race")
+    assert third == second
+    assert calls["count"] == 2
+
+
+def test_payroll_cache_reports_hits_and_misses(monkeypatch):
+    from prometheus_client import REGISTRY
+
+    main.invalidate_payroll_cache("tenant-metrics")
+    monkeypatch.setattr(main, "engine", object())
+    monkeypatch.setattr(main.pd, "read_sql_query", lambda query, engine: main.pd.DataFrame([]))
+
+    before_hit = REGISTRY.get_sample_value(
+        "atlas_analytics_cache_events_total", {"cache": "payroll", "result": "hit"}
+    ) or 0
+    before_miss = REGISTRY.get_sample_value(
+        "atlas_analytics_cache_events_total", {"cache": "payroll", "result": "miss"}
+    ) or 0
+
+    main.get_payroll_analytics(x_tenant_id="tenant-metrics")
+    main.get_payroll_analytics(x_tenant_id="tenant-metrics")
+
+    after_hit = REGISTRY.get_sample_value(
+        "atlas_analytics_cache_events_total", {"cache": "payroll", "result": "hit"}
+    ) or 0
+    after_miss = REGISTRY.get_sample_value(
+        "atlas_analytics_cache_events_total", {"cache": "payroll", "result": "miss"}
+    ) or 0
+    assert after_miss == before_miss + 1
+    assert after_hit == before_hit + 1

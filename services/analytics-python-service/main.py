@@ -1,3 +1,15 @@
+"""Analytics API.
+
+Payroll cache consistency: every tenant has a monotonically increasing
+*generation* counter. A read snapshots the generation when it starts and
+fills the cache under a key that embeds it (`payroll_<tenant>_g<n>`).
+Invalidation increments the generation and drops the tenant's keys, so a
+read that queried just before an invalidation writes to an orphaned key
+instead of restoring stale data under the new generation. The superseding
+invalidation removes the previous generation's keys, so they cannot grow
+without bound.
+"""
+
 import logging
 import hashlib
 import re
@@ -37,11 +49,19 @@ payroll_cache = {}
 payroll_cache_timestamp = {}
 PAYROLL_CACHE_TTL = 300
 payroll_cache_lock = threading.Lock()
+# tenant -> current cache generation. Guarded by payroll_cache_lock.
+payroll_cache_generation = {}
 
 department_cache = {}
 department_cache_timestamp = {}
 DEPARTMENT_CACHE_TTL = 300
 department_cache_lock = threading.Lock()
+
+CACHE_EVENTS_TOTAL = Counter(
+    "atlas_analytics_cache_events_total",
+    "Analytics cache lookups by cache and outcome",
+    labelnames=["cache", "result"],
+)
 
 
 def invalidate_department_cache(tenant_id=None):
@@ -57,11 +77,16 @@ def invalidate_department_cache(tenant_id=None):
 def invalidate_payroll_cache(tenant_id=None):
     with payroll_cache_lock:
         if tenant_id:
-            payroll_cache.pop(f"payroll_{tenant_id}", None)
-            payroll_cache_timestamp.pop(f"payroll_{tenant_id}", None)
+            payroll_cache_generation[tenant_id] = payroll_cache_generation.get(tenant_id, 0) + 1
+            prefix = f"payroll_{tenant_id}_"
+            for key in [k for k in payroll_cache if k.startswith(prefix)]:
+                payroll_cache.pop(key, None)
+                payroll_cache_timestamp.pop(key, None)
         else:
             payroll_cache.clear()
             payroll_cache_timestamp.clear()
+            for existing in list(payroll_cache_generation):
+                payroll_cache_generation[existing] += 1
 
 
 def record_payroll_write(tenant_id=None):
@@ -722,11 +747,14 @@ def get_payroll_analytics(x_tenant_id: str = Header("default", alias="X-Tenant-I
     if not engine:
         raise HTTPException(status_code=500, detail="Database connection failed")
 
-    cache_key = f"payroll_{x_tenant_id}"
     now = time.time()
     with payroll_cache_lock:
+        generation = payroll_cache_generation.get(x_tenant_id, 0)
+        cache_key = f"payroll_{x_tenant_id}_g{generation}"
         if cache_key in payroll_cache and (now - payroll_cache_timestamp.get(cache_key, 0)) < PAYROLL_CACHE_TTL:
+            CACHE_EVENTS_TOTAL.labels(cache="payroll", result="hit").inc()
             return payroll_cache[cache_key]
+        CACHE_EVENTS_TOTAL.labels(cache="payroll", result="miss").inc()
 
     try:
         query = """
@@ -739,8 +767,13 @@ def get_payroll_analytics(x_tenant_id: str = Header("default", alias="X-Tenant-I
         df = pd.read_sql_query(text(query).bindparams(tenant_id=x_tenant_id), engine)
         result = df.to_dict(orient="records")
         with payroll_cache_lock:
-            payroll_cache[cache_key] = result
-            payroll_cache_timestamp[cache_key] = now
+            # Only fill the key this read snapshotted. If an invalidation
+            # happened meanwhile the generation moved on, and writing the old
+            # key would leave this request's stale rows unreachable (or worse,
+            # reachable if keys were reused).
+            if payroll_cache_generation.get(x_tenant_id, 0) == generation:
+                payroll_cache[cache_key] = result
+                payroll_cache_timestamp[cache_key] = now
         return result
     except Exception:
         logger.exception("analytics.payroll_failed", extra={"tenant_id": x_tenant_id})
