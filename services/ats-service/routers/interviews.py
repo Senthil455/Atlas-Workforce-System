@@ -32,10 +32,20 @@ def create_interview(
     x_tenant_id: str = Header("default", alias="X-Tenant-Id"),
     db: Session = Depends(get_db),
 ):
-    if data.interviewer_id and crud.check_interview_overlap(db, data.interviewer_id, data.scheduled_at, data.duration_minutes):
-        logger.warning("interview.overlap_rejected", extra={"interviewer_id": data.interviewer_id, "scheduled_at": data.scheduled_at.isoformat() if data.scheduled_at else None})
-        raise HTTPException(status_code=409, detail="Interviewer already has an interview scheduled at this time")
-    interview = crud.create_interview(db, x_tenant_id, data)
+    try:
+        interview = crud.create_interview(db, x_tenant_id, data)
+    except crud.InterviewConflictError as exc:
+        logger.warning("interview.overlap_rejected", extra={
+            "interviewer_id": data.interviewer_id,
+            "scheduled_at": data.scheduled_at.isoformat() if data.scheduled_at else None,
+        })
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Interviewer already has an interview in this time window",
+                "conflicting_interview": exc.conflict,
+            },
+        )
     if not interview:
         raise HTTPException(status_code=400, detail="Application not found")
     return interview
@@ -48,9 +58,18 @@ def update_interview(
     x_tenant_id: str = Header("default", alias="X-Tenant-Id"),
     db: Session = Depends(get_db),
 ):
-    interview = crud.update_interview(db, interview_id, x_tenant_id, data)
+    try:
+        interview = crud.update_interview(db, interview_id, x_tenant_id, data)
+    except crud.InterviewConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Interviewer already has an interview in this time window",
+                "conflicting_interview": exc.conflict,
+            },
+        )
     if interview is None:
-        raise HTTPException(status_code=404, detail="Interview not found or time slot conflict")
+        raise HTTPException(status_code=404, detail="Interview not found")
     return interview
 
 
