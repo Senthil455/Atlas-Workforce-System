@@ -944,7 +944,11 @@ def get_ai_insights(x_tenant_id: str = Header("default", alias="X-Tenant-Id")):
 
         context = f"Department Headcounts: {json.dumps(dept_data)}. Payroll Trends: {json.dumps(payroll_data)}."
 
-        response = client.chat.completions.create(
+        try:
+            ai_timeout = float(os.environ.get("OPENAI_TIMEOUT_SEC", "20"))
+        except (TypeError, ValueError):
+            ai_timeout = 20.0
+        response = client.with_options(timeout=ai_timeout).chat.completions.create(
             model="gpt-4",
             messages=[
                 {

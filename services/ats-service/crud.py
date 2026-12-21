@@ -311,15 +311,29 @@ def list_applications(
 
 
 def create_application(db: Session, tenant_id: str, data: schemas.ApplicationCreate) -> Optional[dict]:
-    job = db.query(Job).filter(Job.id == data.job_id).first()
+    # Scope both lookups to the caller's tenant so a tenant cannot create an
+    # application that links another tenant's Job or Candidate.
+    job = (
+        db.query(Job)
+        .filter(Job.id == data.job_id, Job.tenant_id == tenant_id)
+        .first()
+    )
     if not job:
         return None
-    candidate = db.query(Candidate).filter(Candidate.id == data.candidate_id).first()
+    candidate = (
+        db.query(Candidate)
+        .filter(Candidate.id == data.candidate_id, Candidate.tenant_id == tenant_id)
+        .first()
+    )
     if not candidate:
         return None
     existing = (
         db.query(Application)
-        .filter(Application.job_id == data.job_id, Application.candidate_id == data.candidate_id)
+        .filter(
+            Application.tenant_id == tenant_id,
+            Application.job_id == data.job_id,
+            Application.candidate_id == data.candidate_id,
+        )
         .first()
     )
     if existing:
@@ -519,7 +533,13 @@ def list_interviews(
 
 
 def create_interview(db: Session, tenant_id: str, data: schemas.InterviewCreate) -> Optional[dict]:
-    app = db.query(Application).filter(Application.id == data.application_id).first()
+    # Scope to tenant so a caller cannot schedule an interview against another
+    # tenant's application.
+    app = (
+        db.query(Application)
+        .filter(Application.id == data.application_id, Application.tenant_id == tenant_id)
+        .first()
+    )
     if not app:
         return None
 
@@ -634,7 +654,13 @@ def list_offers(
 
 
 def create_offer(db: Session, tenant_id: str, data: schemas.OfferCreate) -> Optional[dict]:
-    app = db.query(Application).filter(Application.id == data.application_id).first()
+    # Scope to tenant so a caller cannot generate an offer against another
+    # tenant's application.
+    app = (
+        db.query(Application)
+        .filter(Application.id == data.application_id, Application.tenant_id == tenant_id)
+        .first()
+    )
     if not app:
         return None
     offer = Offer(tenant_id=tenant_id, **data.model_dump())
@@ -1096,7 +1122,13 @@ def generate_offer_letter(
     offer = db.query(Offer).filter(Offer.id == offer_id, Offer.tenant_id == tenant_id).first()
     if not offer:
         return None
-    template = db.query(OfferTemplate).filter(OfferTemplate.id == template_id).first()
+    # Scope the template lookup to tenant so another tenant's template cannot
+    # be rendered against this offer.
+    template = (
+        db.query(OfferTemplate)
+        .filter(OfferTemplate.id == template_id, OfferTemplate.tenant_id == tenant_id)
+        .first()
+    )
     if not template:
         t = db.query(OfferTemplate).filter(
             OfferTemplate.tenant_id == tenant_id,
@@ -1105,8 +1137,20 @@ def generate_offer_letter(
             return None
         template = t
 
-    app = db.query(Application).filter(Application.id == offer.application_id).first()
-    candidate = db.query(Candidate).filter(Candidate.id == app.candidate_id).first() if app else None
+    # Offer is already tenant-scoped above, so the application it points to is
+    # the same tenant by invariant; keep the tenant filter explicit for
+    # defence in depth against any future orphan rows.
+    app = (
+        db.query(Application)
+        .filter(Application.id == offer.application_id, Application.tenant_id == tenant_id)
+        .first()
+    )
+    candidate = (
+        db.query(Candidate)
+        .filter(Candidate.id == app.candidate_id, Candidate.tenant_id == tenant_id)
+        .first()
+        if app else None
+    )
     job = db.query(Job).filter(Job.id == app.job_id).first() if app else None
 
     variables = {

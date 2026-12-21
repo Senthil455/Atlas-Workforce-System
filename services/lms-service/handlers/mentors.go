@@ -138,6 +138,22 @@ func (h *MentorSessionHandler) List(c *fiber.Ctx) error {
 	tenantID := middleware.GetTenant(c)
 	mentorID := c.Query("mentor_id")
 	menteeID := c.Query("mentee_id")
+	// Mentor sessions carry private notes/feedback between the pair. A
+	// non-admin caller must be either the mentor or the mentee; otherwise the
+	// list used to expose every pair's private notes to the whole tenant.
+	if !middleware.CanManageContent(c) {
+		callerID := middleware.GetUserID(c)
+		if callerID == "" {
+			return middleware.Forbidden(c)
+		}
+		if mentorID == "" && menteeID == "" {
+			menteeID = callerID
+		} else if mentorID != "" && mentorID != callerID && menteeID != callerID {
+			return middleware.Forbidden(c)
+		} else if menteeID != "" && menteeID != callerID && mentorID != callerID {
+			return middleware.Forbidden(c)
+		}
+	}
 	query := h.DB.Where("tenant_id = ?", tenantID).Preload("Mentor")
 	if mentorID != "" { query = query.Where("mentor_id = ?", mentorID) }
 	if menteeID != "" { query = query.Where("mentee_id = ?", menteeID) }

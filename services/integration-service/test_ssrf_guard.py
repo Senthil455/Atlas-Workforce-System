@@ -114,15 +114,15 @@ async def test_delivery_never_posts_to_blocked_destination(monkeypatch):
 
     called = []
 
-    class FakeResponse:
-        status_code = 200
-        text = "should-not-happen"
-
-    async def fake_post(*args, **kwargs):
+    def fake_stream(*args, **kwargs):
         called.append((args, kwargs))
-        return FakeResponse()
+        raise AssertionError("should not reach HTTP stream for a blocked destination")
 
-    monkeypatch.setattr(webhook_engine, "get_client", lambda: type("C", (), {"post": staticmethod(fake_post)})())
+    monkeypatch.setattr(
+        webhook_engine,
+        "get_client",
+        lambda: type("C", (), {"stream": staticmethod(fake_stream)})(),
+    )
     status, body = await webhook_engine.deliver_webhook(
         "http://169.254.169.254/latest/meta-data/",
         {"event": "test"},

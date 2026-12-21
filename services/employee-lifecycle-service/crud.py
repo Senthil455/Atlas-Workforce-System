@@ -110,9 +110,27 @@ def update_offboarding_record(db: Session, record_id: UUID, tenant_id: str, data
 # ── Exit Interviews ───────────────────────────────────────────────
 
 def create_exit_interview(db: Session, tenant_id: str, data: dict):
+    # Verify the parent offboarding belongs to the caller's tenant before
+    # creating the interview, so a leaked UUID from another tenant cannot
+    # flip exit_interview_completed on a record that does not belong here.
+    offboarding_id = data.get("offboarding_id")
+    if offboarding_id is None:
+        return None
+    parent = (
+        db.query(OffboardingRecord)
+        .filter(OffboardingRecord.id == offboarding_id, OffboardingRecord.tenant_id == tenant_id)
+        .first()
+    )
+    if parent is None:
+        return None
     obj = ExitInterview(tenant_id=tenant_id, **data)
     db.add(obj); db.commit(); db.refresh(obj)
-    db.query(OffboardingRecord).filter(OffboardingRecord.id == obj.offboarding_id).update({"exit_interview_completed": True})
+    # Keep the tenant guard on the update too — belt-and-braces against a
+    # concurrent delete of the parent between the check above and here.
+    db.query(OffboardingRecord).filter(
+        OffboardingRecord.id == obj.offboarding_id,
+        OffboardingRecord.tenant_id == tenant_id,
+    ).update({"exit_interview_completed": True})
     db.commit(); return obj
 
 def get_exit_interview(db: Session, interview_id: UUID, tenant_id: str):

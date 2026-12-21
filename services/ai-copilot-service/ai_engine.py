@@ -164,7 +164,15 @@ async def _openai_chat(
     messages.extend(history[-20:])
     messages.append({"role": "user", "content": message})
 
-    response = client.chat.completions.create(
+    # Cap total time on the OpenAI call so a slow upstream cannot pin a
+    # FastAPI worker for minutes (OpenAI's SDK default is unbounded for the
+    # user-visible request; only the HTTP read has a vendor default). Value is
+    # tunable via OPENAI_TIMEOUT_SEC; the rule-based fallback handles timeouts.
+    try:
+        timeout = float(os.environ.get("OPENAI_TIMEOUT_SEC", "20"))
+    except (TypeError, ValueError):
+        timeout = 20.0
+    response = client.with_options(timeout=timeout).chat.completions.create(
         model=os.environ.get("OPENAI_MODEL", "gpt-4"),
         messages=messages,
         temperature=0.7,

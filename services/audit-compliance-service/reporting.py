@@ -290,6 +290,20 @@ def _stringify(value) -> str:
     return str(value)
 
 
+# OWASP CSV-injection prefixes: Excel/LibreOffice will evaluate a cell that
+# starts with any of these as a formula. Audit exports feed cells like
+# actor_id / violation description that originate from untrusted user input, so
+# every cell is neutralised before it reaches csv.writer.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value) -> str:
+    text = _stringify(value)
+    if text and text[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
+
 def select_columns(available: list[str], requested: Optional[list]) -> list[str]:
     if not requested:
         return list(available)
@@ -328,7 +342,7 @@ def rows_to_csv(columns: list[str], rows: list[dict]) -> str:
     writer = csv.writer(output)
     writer.writerow(columns)
     for row in rows:
-        writer.writerow([_stringify(row.get(column)) for column in columns])
+        writer.writerow([_csv_safe(row.get(column)) for column in columns])
     return output.getvalue()
 
 

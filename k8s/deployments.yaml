@@ -18,6 +18,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: api-gateway
         image: ghcr.io/senthil455/atlas-workforce-system/api-gateway-node:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -26,6 +29,7 @@ spec:
         - containerPort: 8080
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -47,11 +51,19 @@ spec:
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -73,6 +85,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: frontend
         image: ghcr.io/senthil455/atlas-workforce-system/frontend:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -81,6 +96,7 @@ spec:
         - containerPort: 3000
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -102,6 +118,18 @@ spec:
             port: 3000
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: next-cache
+          mountPath: /app/.next/cache
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+      - name: next-cache
+        emptyDir:
+          sizeLimit: 256Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -123,6 +151,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: auth-service
         image: ghcr.io/senthil455/atlas-workforce-system/auth-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -131,6 +162,7 @@ spec:
         - containerPort: 8010
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -152,6 +184,9 @@ spec:
             port: 8010
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         env:
         - name: REDIS_URL
           valueFrom:
@@ -164,6 +199,11 @@ spec:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -185,6 +225,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: employee-service
         image: ghcr.io/senthil455/atlas-workforce-system/employee-python-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -193,6 +236,7 @@ spec:
         - containerPort: 8001
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -214,11 +258,19 @@ spec:
             port: 8001
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -240,6 +292,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: payroll-service
         image: ghcr.io/senthil455/atlas-workforce-system/payroll-java-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -248,6 +303,7 @@ spec:
         - containerPort: 8002
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -269,11 +325,19 @@ spec:
             port: 8002
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -295,6 +359,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: analytics-service
         image: ghcr.io/senthil455/atlas-workforce-system/analytics-python-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -303,6 +370,7 @@ spec:
         - containerPort: 8003
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -324,11 +392,19 @@ spec:
             port: 8003
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -350,6 +426,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: notification-service
         image: ghcr.io/senthil455/atlas-workforce-system/notification-go-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -358,6 +437,7 @@ spec:
         - containerPort: 8004
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -379,11 +459,19 @@ spec:
             port: 8004
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -405,6 +493,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: attendance-service
         image: ghcr.io/senthil455/atlas-workforce-system/attendance-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -413,6 +504,7 @@ spec:
         - containerPort: 8005
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -434,11 +526,19 @@ spec:
             port: 8005
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -460,6 +560,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: leave-service
         image: ghcr.io/senthil455/atlas-workforce-system/leave-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -468,6 +571,7 @@ spec:
         - containerPort: 8006
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -489,11 +593,19 @@ spec:
             port: 8006
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -515,6 +627,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: audit-compliance-service
         image: ghcr.io/senthil455/atlas-workforce-system/audit-compliance-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -523,6 +638,7 @@ spec:
         - containerPort: 8011
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -544,11 +660,19 @@ spec:
             port: 8011
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -570,6 +694,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: ats-service
         image: ghcr.io/senthil455/atlas-workforce-system/ats-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -578,6 +705,7 @@ spec:
         - containerPort: 8012
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -599,11 +727,19 @@ spec:
             port: 8012
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -625,6 +761,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: lms-service
         image: ghcr.io/senthil455/atlas-workforce-system/lms-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -633,6 +772,7 @@ spec:
         - containerPort: 8013
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -654,11 +794,19 @@ spec:
             port: 8013
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -680,6 +828,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: performance-service
         image: ghcr.io/senthil455/atlas-workforce-system/performance-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -688,6 +839,7 @@ spec:
         - containerPort: 8014
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -709,11 +861,19 @@ spec:
             port: 8014
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -735,6 +895,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: ai-copilot-service
         image: ghcr.io/senthil455/atlas-workforce-system/ai-copilot-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -743,6 +906,7 @@ spec:
         - containerPort: 8015
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -764,11 +928,19 @@ spec:
             port: 8015
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -790,6 +962,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: integration-service
         image: ghcr.io/senthil455/atlas-workforce-system/integration-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -798,6 +973,7 @@ spec:
         - containerPort: 8016
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -819,11 +995,19 @@ spec:
             port: 8016
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -845,6 +1029,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: employee-lifecycle-service
         image: ghcr.io/senthil455/atlas-workforce-system/employee-lifecycle-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -853,6 +1040,7 @@ spec:
         - containerPort: 8020
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -874,11 +1062,19 @@ spec:
             port: 8020
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -900,6 +1096,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: security-service
         image: ghcr.io/senthil455/atlas-workforce-system/security-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -908,6 +1107,7 @@ spec:
         - containerPort: 8050
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -929,6 +1129,9 @@ spec:
             port: 8050
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
@@ -942,6 +1145,11 @@ spec:
             secretKeyRef:
               name: atlas-secrets
               key: SECURITY_INTERNAL_KEY
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -963,6 +1171,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 1001
         fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      automountServiceAccountToken: false
       containers:
       - name: ai-service
         image: ghcr.io/senthil455/atlas-workforce-system/ai-service:a89d2bce0db49b3aab7677fbf2ba08c79cd0efb3
@@ -971,6 +1182,7 @@ spec:
         - containerPort: 8065
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -992,8 +1204,15 @@ spec:
             port: 8065
           initialDelaySeconds: 5
           periodSeconds: 10
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
         envFrom:
         - secretRef:
             name: atlas-secrets
         - configMapRef:
             name: atlas-config
+      volumes:
+      - name: tmp
+        emptyDir:
+          sizeLimit: 128Mi

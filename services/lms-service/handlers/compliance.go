@@ -17,8 +17,22 @@ type ComplianceHandler struct {
 
 func (h *ComplianceHandler) List(c *fiber.Ctx) error {
 	tenantID := middleware.GetTenant(c)
+	// Compliance training status is personal data; a non-admin caller may
+	// only see their own row. Previously omitting employee_id returned the
+	// whole tenant's compliance roster.
+	employeeID := c.Query("employee_id")
+	if !middleware.CanManageContent(c) {
+		callerID := middleware.GetUserID(c)
+		if callerID == "" {
+			return middleware.Forbidden(c)
+		}
+		if employeeID != "" && employeeID != callerID {
+			return middleware.Forbidden(c)
+		}
+		employeeID = callerID
+	}
 	query := h.DB.Where("tenant_id = ?", tenantID)
-	if employeeID := c.Query("employee_id"); employeeID != "" {
+	if employeeID != "" {
 		query = query.Where("employee_id = ?", employeeID)
 	}
 	if status := c.Query("status"); status != "" {
@@ -43,6 +57,12 @@ func (h *ComplianceHandler) List(c *fiber.Ctx) error {
 }
 
 func (h *ComplianceHandler) Create(c *fiber.Ctx) error {
+	// Assigning compliance training to employees is an admin/instructor
+	// action. Previously any tenant user could spam trainings onto a
+	// colleague to make them appear overdue.
+	if !middleware.CanManageContent(c) {
+		return middleware.Forbidden(c)
+	}
 	tenantID := middleware.GetTenant(c)
 	var req struct {
 		CourseID       string `json:"course_id"`
@@ -91,6 +111,13 @@ func (h *ComplianceHandler) Update(c *fiber.Ctx) error {
 	if err := h.DB.Where("id = ? AND tenant_id = ?", id, tenantID).First(&training).Error; err != nil {
 		return c.Status(http.StatusNotFound).JSON(fiber.Map{"error": "Training not found"})
 	}
+	// Setting status/score/completed_date is an instructor/admin action: it
+	// records that the employee has completed the compliance requirement.
+	// Previously any authenticated caller could flip their own (or anyone
+	// else's) training to COMPLETED and bypass the requirement entirely.
+	if !middleware.CanManageContent(c) {
+		return middleware.Forbidden(c)
+	}
 
 	var req struct {
 		Status        string  `json:"status"`
@@ -122,6 +149,11 @@ func (h *ComplianceHandler) Update(c *fiber.Ctx) error {
 }
 
 func (h *ComplianceHandler) Delete(c *fiber.Ctx) error {
+	// Deleting a compliance training record would let a user hide an
+	// outstanding or violated requirement; restrict to admin/instructor.
+	if !middleware.CanManageContent(c) {
+		return middleware.Forbidden(c)
+	}
 	tenantID := middleware.GetTenant(c)
 	id := c.Params("id")
 	var training models.ComplianceTraining

@@ -33,7 +33,10 @@ def update_record(record_id: UUID, payload: schemas.OffboardingRecordUpdate, x_t
 def create_exit_interview(record_id: UUID, payload: schemas.ExitInterviewCreate, x_tenant_id: str = Header("default", alias="X-Tenant-Id"), db: Session = Depends(get_db)):
     data = payload.model_dump()
     data["offboarding_id"] = record_id
-    return crud.create_exit_interview(db, x_tenant_id, data)
+    result = crud.create_exit_interview(db, x_tenant_id, data)
+    if not result:
+        raise HTTPException(404, detail="Offboarding record not found")
+    return result
 
 @router.get("/lifecycle/offboarding/{record_id}/exit-interview")
 def get_exit_interview(record_id: UUID, x_tenant_id: str = Header("default", alias="X-Tenant-Id"), db: Session = Depends(get_db)):

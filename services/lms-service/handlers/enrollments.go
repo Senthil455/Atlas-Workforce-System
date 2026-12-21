@@ -19,9 +19,23 @@ type EnrollmentHandler struct {
 func (h *EnrollmentHandler) List(c *fiber.Ctx) error {
 	tenantID := middleware.GetTenant(c)
 
-	query := h.DB.Where("tenant_id = ?", tenantID)
+	// Students may only list their own enrollments; instructors/admins see
+	// everyone's. Previously a student could enumerate the whole tenant's
+	// learning progress just by omitting employee_id.
+	employeeID := c.Query("employee_id")
+	if !middleware.CanManageContent(c) {
+		callerID := middleware.GetUserID(c)
+		if callerID == "" {
+			return middleware.Forbidden(c)
+		}
+		if employeeID != "" && employeeID != callerID {
+			return middleware.Forbidden(c)
+		}
+		employeeID = callerID
+	}
 
-	if employeeID := c.Query("employee_id"); employeeID != "" {
+	query := h.DB.Where("tenant_id = ?", tenantID)
+	if employeeID != "" {
 		query = query.Where("employee_id = ?", employeeID)
 	}
 	if courseID := c.Query("course_id"); courseID != "" {

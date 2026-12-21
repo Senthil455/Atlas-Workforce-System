@@ -99,6 +99,12 @@ func (h *RecommendationHandler) Acknowledge(c *fiber.Ctx) error {
 	if err := h.DB.Where("id = ? AND tenant_id = ?", id, tenantID).First(&rec).Error; err != nil {
 		return c.Status(http.StatusNotFound).JSON(fiber.Map{"error": "Recommendation not found"})
 	}
+	// Only the recipient (or an admin) may acknowledge the recommendation;
+	// previously any tenant user could flip anyone else's recommendation to
+	// ACKNOWLEDGED.
+	if !middleware.OwnsOrAdmin(c, rec.EmployeeID) {
+		return middleware.Forbidden(c)
+	}
 	h.DB.Model(&rec).Update("status", "ACKNOWLEDGED")
 	return c.JSON(fiber.Map{"data": rec})
 }
@@ -110,6 +116,19 @@ type JourneyHandler struct {
 func (h *JourneyHandler) List(c *fiber.Ctx) error {
 	tenantID := middleware.GetTenant(c)
 	employeeID := c.Query("employee_id")
+	// Learning journeys hold personal progress data. Non-admins may only see
+	// their own journey; the previous behaviour returned every employee's
+	// journey when the query omitted employee_id.
+	if !middleware.CanManageContent(c) {
+		callerID := middleware.GetUserID(c)
+		if callerID == "" {
+			return middleware.Forbidden(c)
+		}
+		if employeeID != "" && employeeID != callerID {
+			return middleware.Forbidden(c)
+		}
+		employeeID = callerID
+	}
 	query := h.DB.Where("tenant_id = ?", tenantID)
 	if employeeID != "" {
 		query = query.Where("employee_id = ?", employeeID)
@@ -127,6 +146,18 @@ func (h *JourneyHandler) Create(c *fiber.Ctx) error {
 	if err := c.BodyParser(&req); err != nil {
 		return c.Status(http.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request"})
 	}
+	// Non-admins may only create their own journey; previously a caller could
+	// name any employee_id in the body and seed a journey for them.
+	if !middleware.CanManageContent(c) {
+		callerID := middleware.GetUserID(c)
+		if callerID == "" {
+			return middleware.Forbidden(c)
+		}
+		if req.EmployeeID != "" && req.EmployeeID != callerID {
+			return middleware.Forbidden(c)
+		}
+		req.EmployeeID = callerID
+	}
 	req.ID = uuid.New().String()
 	req.TenantID = tenantID
 	req.Status = "ACTIVE"
@@ -142,6 +173,12 @@ func (h *JourneyHandler) Update(c *fiber.Ctx) error {
 	var journey models.LearningJourney
 	if err := h.DB.Where("id = ? AND tenant_id = ?", id, tenantID).First(&journey).Error; err != nil {
 		return c.Status(http.StatusNotFound).JSON(fiber.Map{"error": "Journey not found"})
+	}
+	// Only the owner or an admin may change progress. Previously any
+	// authenticated caller in the tenant could mark anyone else's course
+	// complete.
+	if !middleware.OwnsOrAdmin(c, journey.EmployeeID) {
+		return middleware.Forbidden(c)
 	}
 	var req struct {
 		CurrentStep int     `json:"current_step"`

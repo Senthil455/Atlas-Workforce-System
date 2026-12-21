@@ -126,6 +126,19 @@ func (h *AssessmentHandler) List(c *fiber.Ctx) error {
 		})
 	}
 
+	// The Questions blob embeds correct_answer for each question. Returning
+	// it in a list view leaks every answer in the tenant to any authenticated
+	// caller. Students take assessments via StartAttempt, which returns
+	// answer-stripped questions; the Get endpoint still returns the sanitised
+	// questions. For List, wipe the raw blob unless the caller can manage
+	// content.
+	includeQuestions := middleware.CanManageContent(c)
+	if !includeQuestions {
+		for i := range assessments {
+			assessments[i].Questions = nil
+		}
+	}
+
 	return c.JSON(fiber.Map{
 		"data":      assessments,
 		"total":     total,
@@ -235,7 +248,10 @@ func (h *AssessmentHandler) Get(c *fiber.Ctx) error {
 		})
 	}
 
-	includeAnswers := c.Query("include_answers") == "true"
+	// Only instructors/admins may receive correct_answer alongside the
+	// questions — a student calling Get?include_answers=true would otherwise
+	// trivially bypass the quiz.
+	includeAnswers := c.Query("include_answers") == "true" && middleware.CanManageContent(c)
 
 	if !includeAnswers && assessment.Questions != nil {
 		var questions []map[string]interface{}
@@ -586,8 +602,22 @@ func (h *AssessmentHandler) GetAttempts(c *fiber.Ctx) error {
 		})
 	}
 
+	// Students may only list their own attempts; instructors/admins may list
+	// every attempt against the assessment. Omitting employee_id as a student
+	// used to return the whole class's attempts (and their Answers blob).
+	employeeID := c.Query("employee_id")
+	if !middleware.CanManageContent(c) {
+		callerID := middleware.GetUserID(c)
+		if callerID == "" {
+			return middleware.Forbidden(c)
+		}
+		if employeeID != "" && employeeID != callerID {
+			return middleware.Forbidden(c)
+		}
+		employeeID = callerID
+	}
 	query := h.DB.Where("assessment_id = ? AND tenant_id = ?", assessmentID, tenantID)
-	if employeeID := c.Query("employee_id"); employeeID != "" {
+	if employeeID != "" {
 		query = query.Where("employee_id = ?", employeeID)
 	}
 

@@ -252,11 +252,28 @@ async def deliver_webhook(
     if safe_headers:
         headers.update(safe_headers)
 
+    # Stream the response so a hostile destination that replies with a huge
+    # body cannot blow up this worker's memory: we stop reading once we have
+    # enough bytes to store in the delivery log.
+    max_response_bytes = MAX_RESPONSE_BODY_CHARS * 4  # UTF-8 worst case
     try:
-        response = await client.post(url, content=body, headers=headers, timeout=timeout_sec, follow_redirects=False)
-        if response.status_code in (301, 302, 303, 307, 308):
-            return response.status_code, "Redirects are not followed for webhook deliveries"
-        return response.status_code, response.text[:MAX_RESPONSE_BODY_CHARS]
+        async with client.stream(
+            "POST", url, content=body, headers=headers, timeout=timeout_sec, follow_redirects=False
+        ) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                return response.status_code, "Redirects are not followed for webhook deliveries"
+            buf = bytearray()
+            async for chunk in response.aiter_bytes():
+                if not chunk:
+                    continue
+                remaining = max_response_bytes - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= max_response_bytes:
+                    break
+            text = buf.decode("utf-8", errors="replace")[:MAX_RESPONSE_BODY_CHARS]
+            return response.status_code, text
     except httpx.TimeoutException:
         return 408, "Request timed out"
     except httpx.RequestError as e:

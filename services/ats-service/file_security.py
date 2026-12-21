@@ -28,7 +28,9 @@ EXECUTABLE_MAGIC_PREFIXES = [
 # HTML named as .txt is still an HTML payload; reject it rather than trusting
 # the extension.
 HTML_PREFIXES = (b'<!doctype html', b'<html', b'<head', b'<body', b'<script')
-PDF_JAVASCRIPT_SCAN_BYTES = 64 * 1024
+# Scan the whole PDF for /JavaScript or /JS markers. The previous 64 KiB cap
+# missed scripts stored deeper in the document; MAX_FILE_SIZE already caps the
+# total bytes at 10 MiB, so the extra work is bounded.
 UPLOAD_DIR = os.environ.get('FILE_UPLOAD_DIR', '/data/uploads')
 
 KIND_TO_MIME = {
@@ -119,8 +121,7 @@ def scan_for_executable_content(file_bytes: bytes) -> bool:
 
 
 def pdf_has_embedded_javascript(file_bytes: bytes) -> bool:
-    head = file_bytes[:PDF_JAVASCRIPT_SCAN_BYTES]
-    return b'/JavaScript' in head or b'/JS' in head
+    return b'/JavaScript' in file_bytes or b'/JS' in file_bytes
 
 
 def validate_file(

@@ -379,6 +379,15 @@ def export_audit_logs_csv(
 
     logs = q.all()
 
+    # Neutralise cells that would be evaluated as formulas by Excel/
+    # LibreOffice (OWASP CSV injection). Actor id, action, resource id and
+    # similar fields can originate from attacker-influenced data.
+    def _safe(v):
+        text = str(v) if v is not None else ""
+        if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + text
+        return text
+
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow([
@@ -388,11 +397,11 @@ def export_audit_logs_csv(
     ])
     for log in logs:
         writer.writerow([
-            str(log.id), log.tenant_id, log.event_type, log.actor_id,
-            log.actor_email or "", log.action or "", log.resource_type or "",
-            log.resource_id or "", log.ip_address or "", log.session_id or "",
-            log.hash, log.previous_hash or "",
-            log.created_at.isoformat() if log.created_at else "",
+            _safe(log.id), _safe(log.tenant_id), _safe(log.event_type), _safe(log.actor_id),
+            _safe(log.actor_email or ""), _safe(log.action or ""), _safe(log.resource_type or ""),
+            _safe(log.resource_id or ""), _safe(log.ip_address or ""), _safe(log.session_id or ""),
+            _safe(log.hash), _safe(log.previous_hash or ""),
+            _safe(log.created_at.isoformat() if log.created_at else ""),
         ])
     return output.getvalue()
 

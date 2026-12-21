@@ -37,7 +37,11 @@ COPILOT_PERSONAS: dict[str, str] = PERSONAS
 def _query_llm(system_prompt: str, user_message: str, max_tokens: int = 500) -> str:
     if OPENAI_AVAILABLE:
         try:
-            resp = client.chat.completions.create(
+            try:
+                timeout = float(os.environ.get("OPENAI_TIMEOUT_SEC", "20"))
+            except (TypeError, ValueError):
+                timeout = 20.0
+            resp = client.with_options(timeout=timeout).chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system", "content": system_prompt},

@@ -213,22 +213,46 @@ def test_webhook_without_previous_secret_is_not_usable():
 # ── Delivery path ─────────────────────────────────────────────────
 
 
+class _FakeResponse:
+    def __init__(self, status_code=200, body=b"ok"):
+        self.status_code = status_code
+        self._body = body
+
+    async def aiter_bytes(self):
+        yield self._body
+
+
+class _FakeStreamCtx:
+    def __init__(self, response):
+        self._r = response
+
+    async def __aenter__(self):
+        return self._r
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+def _fake_client_with_stream(captured, response=None):
+    response = response or _FakeResponse()
+
+    def fake_stream(method, url, content=None, headers=None, timeout=None, follow_redirects=None):
+        captured["method"] = method
+        captured["url"] = url
+        captured["content"] = content
+        captured["headers"] = headers
+        return _FakeStreamCtx(response)
+
+    return type("C", (), {"stream": staticmethod(fake_stream)})()
+
+
 @pytest.mark.asyncio
 async def test_delivery_headers_carry_versioned_signature(monkeypatch):
     captured = {}
 
-    class FakeResponse:
-        status_code = 200
-        text = "ok"
-
-    async def fake_post(url, content=None, headers=None, timeout=None, follow_redirects=None):
-        captured["content"] = content
-        captured["headers"] = headers
-        return FakeResponse()
-
     monkeypatch.setenv("WEBHOOK_ALLOW_HTTP", "true")
     monkeypatch.setenv("WEBHOOK_ALLOW_PRIVATE_IPS", "true")
-    monkeypatch.setattr(webhook_engine, "get_client", lambda: type("C", (), {"post": staticmethod(fake_post)})())
+    monkeypatch.setattr(webhook_engine, "get_client", lambda: _fake_client_with_stream(captured))
     signing_out = {}
     status, _ = await webhook_engine.deliver_webhook(
         "http://127.0.0.1:9/hook",
@@ -254,16 +278,9 @@ async def test_delivery_headers_carry_versioned_signature(monkeypatch):
 async def test_delivery_during_grace_carries_both_signatures(monkeypatch):
     captured = {}
 
-    class FakeResponse:
-        status_code = 200
-        text = "ok"
-
-    async def fake_post(url, content=None, headers=None, timeout=None, follow_redirects=None):
-        captured["content"] = content
-        captured["headers"] = headers
-        return FakeResponse()
-
-    monkeypatch.setattr(webhook_engine, "get_client", lambda: type("C", (), {"post": staticmethod(fake_post)})())
+    monkeypatch.setenv("WEBHOOK_ALLOW_HTTP", "true")
+    monkeypatch.setenv("WEBHOOK_ALLOW_PRIVATE_IPS", "true")
+    monkeypatch.setattr(webhook_engine, "get_client", lambda: _fake_client_with_stream(captured))
     await webhook_engine.deliver_webhook(
         "http://127.0.0.1:9/hook",
         {"event": "test"},
@@ -285,15 +302,9 @@ async def test_delivery_during_grace_carries_both_signatures(monkeypatch):
 async def test_delivery_without_secret_is_unsigned(monkeypatch):
     captured = {}
 
-    class FakeResponse:
-        status_code = 200
-        text = "ok"
-
-    async def fake_post(url, content=None, headers=None, timeout=None, follow_redirects=None):
-        captured["headers"] = headers
-        return FakeResponse()
-
-    monkeypatch.setattr(webhook_engine, "get_client", lambda: type("C", (), {"post": staticmethod(fake_post)})())
+    monkeypatch.setenv("WEBHOOK_ALLOW_HTTP", "true")
+    monkeypatch.setenv("WEBHOOK_ALLOW_PRIVATE_IPS", "true")
+    monkeypatch.setattr(webhook_engine, "get_client", lambda: _fake_client_with_stream(captured))
     await webhook_engine.deliver_webhook(
         "http://127.0.0.1:9/hook", {"event": "test"}, "test.event", uuid4(), uuid4(), secret=None
     )
