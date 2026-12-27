@@ -1,6 +1,6 @@
 # Atlas Workforce System
 
-A production‑grade, polyglot microservices platform for **workforce management, payroll processing, real‑time analytics, and live notifications** in a distributed environment. Trusted by **50,000+ users** across **200+ enterprises**.
+A production‑grade, polyglot microservices platform for **workforce management, payroll processing, real‑time analytics, and live notifications** in a distributed environment, spanning 4 backend runtimes behind a central API gateway.
 
 ---
 
